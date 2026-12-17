@@ -160,6 +160,19 @@ cmake --build llama.cpp/build --config Release -j --target llama-server llama-cl
 .venv\Scripts\python.exe poc.py --mt-backend llama --llama-url http://127.0.0.1:8090
 ```
 
+> **让 llama-server 活过后台任务/脚本的清理**：用 `Start-Process` 或 `&` 起的进程会被父级
+> job object 连带杀掉（表现是服务跑得好好的、日志末尾没有报错、然后无声消失）。
+> 用 WMI 起就稳（进程属于 WMI provider，不在调用者的 job 里）：
+>
+> ```powershell
+> $exe = "H:\Models\llama\llama-b12541-bin-win-cuda-12.4-x64\llama-server.exe"
+> $m   = "H:\Models\models\MiniCPM5-2B\MiniCPM5-2B-Q4_K_M.gguf"
+> $cmd = "cmd /c `"`"$exe`" -m `"$m`" --host 127.0.0.1 --port 8090 -ngl 99 -c 4096 -np 4 -t 20 > `"$PWD\tools\llama_server_8090.out`" 2> `"$PWD\tools\llama_server_8090.log`"`""
+> Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{CommandLine=$cmd}
+> ```
+>
+> 注意重定向路径要写**绝对路径**：WMI 起的进程工作目录不是当前目录。
+
 可用 `--mt-backend opus`（默认，CPU）随时切回。`--check` 也支持：
 
 ```powershell
