@@ -1,0 +1,423 @@
+"""离线单元测试: 不需要 GPU / 麦克风 / llama-server.
+
+用法:
+    .venv\\Scripts\\python.exe tools\\test_units.py
+
+所有用例失败会打印 FAIL 并以非零码退出(便于以后接 CI).
+覆盖: 转写重试/超时、stream 收句、切句边界(不重叠)、强制切句标记、
+      真实停口计算、CSV 小数、TTS 空译文/写失败告警、exe 路径校验.
+"""
+import io
+import json
+import os
+import queue
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import contextlib
+import urllib.error
+
+import numpy as np
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+import poc  # noqa: E402
+
+FAILED = []
+
+
+def check(name, cond, detail=""):
+    if cond:
+        print(f"ok    {name}")
+    else:
+        print(f"FAIL  {name}  {detail}")
+        FAILED.append(name)
+
+
+# --------------------------------------------------------------------------- 辅助
+def bare_server_asr(ws=512):
+    """造一个不启动 server/线程的 FireRedServerAsr, 只测纯逻辑."""
+    a = object.__new__(poc.FireRedServerAsr)
+    a.model = ""
+    a.pre_roll = int(0.30 * poc.SAMPLE_RATE)
+    a.max_utt_samples = 0
+    a._buf = np.zeros(0, dtype=np.float32)
+    a._next_win = 0
+    a._in_speech = False
+    a._speech_start = 0
+    a._raw_start = None
+    a._last_raw_end = 0
+    a._ws = ws
+    a._utt_q = queue.Queue()
+    a.finals = queue.Queue()
+    a._pending = 0
+    a._lock = threading.Lock()
+    a.last_meta = {}
+    return a
+
+
+class FakeHttpResponse:
+    def __init__(self, payload):
+        self._payload = payload
+
+    def read(self):
+        return json.dumps(self._payload).encode("utf-8")
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+# --------------------------------------------------------------------------- 用例
+def test_firered_exe_explicit_path():
+    """H3: 显式指定的 exe 不存在时必须报错, 不能静默回退"""
+    missing = os.path.join(tempfile.gettempdir(), "no_such_crispasr.exe")
+    try:
+        poc._find_firered_exe(missing)
+        check("H3 显式 exe 路径无效时报错", False, "没有抛异常")
+    except FileNotFoundError:
+        check("H3 显式 exe 路径无效时报错", True)
+    with tempfile.NamedTemporaryFile(suffix=".exe", delete=False) as f:
+        f.write(b"MZ")
+        tmp = f.name
+    try:
+        check("H3 显式 exe 路径有效时直接使用", poc._find_firered_exe(tmp) == tmp)
+    finally:
+        os.unlink(tmp)
+
+
+def test_transcribe_retry():
+    """H1: 5xx/网络错误要重试, 4xx 直接失败"""
+    calls = {"n": 0}
+    orig = poc.urllib.request.urlopen
+
+    def fake(urlopen_req=None, timeout=None):
+        calls["n"] += 1
+        if calls["n"] <= 2:
+            raise urllib.error.HTTPError("http://x", 503, "busy", {}, None)
+        return FakeHttpResponse({"text": "你好"})
+
+    a = object.__new__(poc.FireRedServerAsr)
+    a.url = "http://127.0.0.1:1"
+    a._http_timeout = 1.0
+    a._http_retries = 2
+    poc.urllib.request.urlopen = fake
+    try:
+        text = a._transcribe(np.zeros(1600, dtype=np.float32))
+        check("H1 前两次 503 后重试成功", text == "你好" and calls["n"] == 3,
+              f"text={text!r} calls={calls['n']}")
+    except Exception as e:
+        check("H1 前两次 503 后重试成功", False, f"异常 {e}")
+    finally:
+        poc.urllib.request.urlopen = orig
+
+    # 4xx 不重试
+    calls["n"] = 0
+
+    def fake_404(req=None, timeout=None):
+        calls["n"] += 1
+        raise urllib.error.HTTPError("http://x", 404, "nope", {}, None)
+
+    poc.urllib.request.urlopen = fake_404
+    try:
+        a._transcribe(np.zeros(1600, dtype=np.float32))
+        check("H1 4xx 不重试", False, "没有抛异常")
+    except Exception:
+        check("H1 4xx 不重试", calls["n"] == 1, f"calls={calls['n']}")
+    finally:
+        poc.urllib.request.urlopen = orig
+
+
+class FakeStreamAsr(poc.FireRedAsr):
+    """不启动子进程的 stream ASR, 用于测 finish() 收句"""
+
+    def __init__(self, items):
+        self._items = list(items)
+        self.accepted = 0
+
+    def accept(self, samples):
+        self.accepted += 1
+
+    def poll(self):
+        if self._items:
+            return self._items.pop(0)
+        return None
+
+
+def test_stream_finish_collects_all():
+    """H2: stream 模式 finish() 要收齐所有句子, 不是只返回第一句"""
+    asr = FakeStreamAsr(["第一句", "第二句", "第三句"])
+    out = asr.finish(timeout=5.0, quiet_s=0.2)
+    check("H2 stream finish 收齐所有句子",
+          out == "第一句 第二句 第三句", f"out={out!r}")
+
+
+def test_emit_no_overlap():
+    """M1: 相邻两句的送解码音频不能重叠(以前 post-roll 会重复计入)"""
+    a = bare_server_asr()
+    n = poc.SAMPLE_RATE
+    buf = np.concatenate([
+        np.zeros(int(0.5 * n), dtype=np.float32),   # 前置静音
+        np.ones(int(1.0 * n), dtype=np.float32),     # "语音"
+        np.zeros(int(0.5 * n), dtype=np.float32),   # 后置静音
+    ])
+    a._buf = buf
+    a._in_speech = True
+    a._speech_start = int(0.5 * n)
+    a._raw_start = int(0.5 * n)
+    a._last_raw_end = int(1.5 * n)
+    cut = int(1.7 * n)
+    s0 = max(0, a._speech_start - a.pre_roll)   # emit 之前先算, emit 会重置 _speech_start
+    a._emit(cut)
+    utt, meta = a._utt_q.get_nowait()
+    check("M1 送解码音频不超过切点", len(utt) == cut - s0,
+          f"len={len(utt)} expect={cut - s0}")
+    check("M1 缓冲裁剪到切点", len(a._buf) == len(buf) - cut and a._next_win == 0,
+          f"buf={len(a._buf)} next_win={a._next_win}")
+
+
+def test_emit_real_speech_end():
+    """M8: 端到端延时要以"真实停口"为起点(主 VAD 会保持 True, 不能直接用)"""
+    a = bare_server_asr()
+    n = poc.SAMPLE_RATE
+    a._buf = np.ones(int(2.0 * n), dtype=np.float32)
+    a._in_speech = True
+    a._speech_start = 0
+    a._raw_start = 0
+    a._last_raw_end = int(1.0 * n)      # 真实语音在 1s 处结束
+    cut = int(1.0 * n + 1.2 * n)        # 端点在真实停口后 1.2s
+    a._emit(cut)
+    utt, meta = a._utt_q.get_nowait()
+    gap = meta["t_endpoint"] - meta["t_speech_end"]
+    check("M8 真实停口 = 端点 - 静音间隙", abs(gap - 1.2) < 0.02, f"gap={gap:.3f}s")
+    check("M8 语音时长按逐窗结果算", abs(meta["speech_s"] - 1.0) < 0.02,
+          f"speech_s={meta['speech_s']:.3f}")
+
+
+def test_emit_forced_flag():
+    """M3: 强制切句要打标记, 供上层不统计端到端延时"""
+    a = bare_server_asr()
+    a._buf = np.ones(int(1.0 * poc.SAMPLE_RATE), dtype=np.float32)
+    a._in_speech = True
+    a._speech_start = 0
+    a._raw_start = 0
+    a._last_raw_end = len(a._buf)
+    a._emit(len(a._buf), forced=True)
+    utt, meta = a._utt_q.get_nowait()
+    check("M3 强制切句带 forced 标记", meta.get("forced") is True)
+
+
+def test_latency_csv_speech_s():
+    """M2: CSV 里 speech_s 要保留小数"""
+    path = os.path.join(tempfile.mkdtemp(), "lat.csv")
+    rec = poc.LatencyRecorder(path)
+    rec.add(zh="a", en="b", asr_ms=867.4, queue_ms=71.2, mt_ms=939.0,
+            tts_first_ms=421.0, tts_total_ms=5365.0, e2e_ms=2298.0, speech_s=5.53)
+    rec.close()
+    with open(path, encoding="utf-8") as f:
+        row = f.read().splitlines()[1].split(",")
+    check("M2 CSV speech_s 保留 2 位小数", row[-1] == "5.53", f"row={row}")
+    check("M2 CSV 毫秒字段取整", row[3] == "867", f"row={row}")
+
+
+def test_tts_empty_text_warns():
+    """H5: 译文没有可朗读字符时要给出提示"""
+    t = object.__new__(poc.Tts)
+    t.tts = type("FakeTts", (), {"sample_rate": 22050})()
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        samples, sr, t_first, n = t.synth("你好，没有英文", play=False)
+    check("H5 无可朗读字符时返回空音频", len(samples) == 0)
+    check("H5 无可朗读字符时打印提示", "无可朗读字符" in buf.getvalue(),
+          buf.getvalue())
+
+
+def test_tts_write_failure_warns():
+    """M5: 输出设备写失败不能静默"""
+    t = object.__new__(poc.Tts)
+
+    class BadOut:
+        def write(self, data):
+            raise OSError("device gone")
+
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        ok = t._write_chunk(BadOut(), np.zeros(10, dtype=np.float32),
+                            22050, 22050, 1)
+    check("M5 写失败返回 False", ok is False)
+    check("M5 写失败打印提示", "输出写入失败" in buf.getvalue(), buf.getvalue())
+
+
+def test_resample_continuity():
+    """重采样必须跨块连续(整数倍率/非整数倍率)"""
+    x = np.sin(np.arange(4800) * 0.05).astype(np.float32)
+    st = {}
+    parts = []
+    for i in range(0, len(x), 800):
+        parts.append(poc.resample_audio(x[i:i + 800], 48000, 16000, st))
+    y = np.concatenate(parts)
+    ref = poc.resample_audio(x, 48000, 16000)
+    check("重采样整数倍率长度一致", len(y) == len(ref), f"{len(y)} vs {len(ref)}")
+    check("重采样整数倍率数值接近", np.max(np.abs(y[:len(ref)] - ref)) < 0.02)
+
+
+def test_find_tts_onnx_picks_matching_name():
+    """L6: 目录里有多个 .onnx 时要挑和目录名对得上的那个"""
+    root = tempfile.mkdtemp()
+    model_dir = os.path.join(root, "vits-piper-en_US-ryan-medium")
+    os.makedirs(model_dir)
+    for name in ("zzz_other.onnx", "en_US-ryan-medium.onnx", "model.onnx"):
+        open(os.path.join(model_dir, name), "wb").close()
+    picked = os.path.basename(poc._find_tts_onnx(model_dir))
+    check("L6 多个 onx 时按目录名匹配", picked == "en_US-ryan-medium.onnx", picked)
+
+    d2 = tempfile.mkdtemp()
+    open(os.path.join(d2, "a.onnx"), "wb").close()
+    only = os.path.basename(poc._find_tts_onnx(d2))
+    check("L6 只有一个 onnx 时直接用", only == "a.onnx", only)
+
+    # 兜底: 谁都匹配不上时按文件名长度挑, 同长度要可复现(不能靠 listdir 顺序)
+    d3 = tempfile.mkdtemp()
+    for name in ("b.onnx", "a.onnx"):
+        open(os.path.join(d3, name), "wb").close()
+    picks = {os.path.basename(poc._find_tts_onnx(d3)) for _ in range(5)}
+    check("L6 兜底选择可复现", len(picks) == 1, str(picks))
+
+
+def test_port_in_use():
+    """L4: 要能区分"端口被抢"和"模型坏了", 前者才值得换端口重试"""
+    import socket
+    s = socket.socket()
+    try:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+        busy = poc._port_in_use(port)
+    finally:
+        s.close()
+    check("L4 占用中的端口判定为已占用", busy is True)
+    check("L4 释放后的端口判定为空闲", poc._port_in_use(port) is False)
+
+
+def test_open_log_appends_and_survives_locked_file():
+    """L5: 日志要追加写; 截断失败(别的实例开着)也不能把日志整个丢掉"""
+    a = object.__new__(poc.FireRedServerAsr)
+    d = tempfile.mkdtemp()
+    path = os.path.join(d, "srv.log")
+    with open(path, "wb") as f:
+        f.write(b"x" * (5 * 1024 * 1024 + 10))   # 超过 5MB 上限
+    # 模拟另一个实例正开着这个文件(Windows 下 os.remove 会失败)
+    holder = open(path, "ab")
+    try:
+        log = a._open_log(path)
+        check("L5 文件被占用时仍返回可用日志句柄", log != subprocess.DEVNULL, repr(log))
+        log.write(b"hello")
+        log.flush()
+        log.close()
+    finally:
+        holder.close()
+    with open(path, "rb") as f:
+        data = f.read()
+    check("L5 日志是追加而不是覆盖", b"hello" in data and b"x" in data,
+          f"len={len(data)}")
+    check("L5 截断失败时保留原文件", len(data) > 5 * 1024 * 1024, f"len={len(data)}")
+
+
+def test_transcribe_timeout_override():
+    """预热要能单独指定短超时/不重试, 否则失败时启动会拖成几分钟"""
+    calls = {"n": 0}
+    orig = poc.urllib.request.urlopen
+
+    def fake(req=None, timeout=None):
+        calls["n"] += 1
+        raise urllib.error.HTTPError("http://x", 503, "busy", {}, None)
+
+    a = object.__new__(poc.FireRedServerAsr)
+    a.url = "http://127.0.0.1:1"
+    a._http_timeout = 30.0
+    a._http_retries = 2
+    poc.urllib.request.urlopen = fake
+    try:
+        a._transcribe(np.zeros(1600, dtype=np.float32), timeout=1.0, retries=0)
+        check("T 预热指定 retries=0 时不重试", False, "没有抛异常")
+    except Exception:
+        check("T 预热指定 retries=0 时不重试", calls["n"] == 1, f"calls={calls['n']}")
+    finally:
+        poc.urllib.request.urlopen = orig
+
+
+def test_sherpa_endpoint_rules():
+    """rule1 是"还没解出内容"时的保护性地板, rule2 才是正常路径的收句阈值"""
+    r1, r2 = poc._sherpa_endpoint_rules(1.0)
+    check("端点规则 默认 rule1 地板 2.4", (r1, r2) == (2.4, 1.0), f"{r1},{r2}")
+    r1, r2 = poc._sherpa_endpoint_rules(3.0)
+    check("端点规则 rule1 不低于 rule2", (r1, r2) == (3.0, 3.0), f"{r1},{r2}")
+    r1, r2 = poc._sherpa_endpoint_rules(1.0, rule1_floor=1.0)
+    check("端点规则 rule1 可被显式调低", (r1, r2) == (1.0, 1.0), f"{r1},{r2}")
+    r1, r2 = poc._sherpa_endpoint_rules(1.0, rule1_floor=0.5)
+    check("端点规则 rule1 仍不小于 rule2", (r1, r2) == (1.0, 1.0), f"{r1},{r2}")
+
+
+def test_make_asr_passes_rule1():
+    """--endpoint-rule1 要一路传到 sherpa 的端点规则里"""
+    captured = {}
+
+    class FakeStreamingAsr:
+        def __init__(self, num_threads=4, silence=0.8, rule1=2.4):
+            captured["silence"] = silence
+            captured["rule1"] = rule1
+
+    class Args:
+        asr_backend = "sherpa"
+        endpoint_silence = 1.2
+        endpoint_rule1 = 0.8
+
+    orig = poc.StreamingAsr
+    poc.StreamingAsr = FakeStreamingAsr
+    try:
+        poc.make_asr(Args())
+    finally:
+        poc.StreamingAsr = orig
+    check("make_asr 把 endpoint_rule1 传给 StreamingAsr",
+          captured.get("rule1") == 0.8 and captured.get("silence") == 1.2,
+          str(captured))
+
+
+def main():
+    tests = [
+        test_firered_exe_explicit_path,
+        test_transcribe_retry,
+        test_transcribe_timeout_override,
+        test_stream_finish_collects_all,
+        test_emit_no_overlap,
+        test_emit_real_speech_end,
+        test_emit_forced_flag,
+        test_latency_csv_speech_s,
+        test_tts_empty_text_warns,
+        test_tts_write_failure_warns,
+        test_resample_continuity,
+        test_find_tts_onnx_picks_matching_name,
+        test_port_in_use,
+        test_open_log_appends_and_survives_locked_file,
+        test_sherpa_endpoint_rules,
+        test_make_asr_passes_rule1,
+    ]
+    for t in tests:
+        try:
+            t()
+        except Exception as e:
+            print(f"FAIL  {t.__name__}  异常 {e}")
+            FAILED.append(t.__name__)
+    print()
+    if FAILED:
+        print(f"{len(FAILED)} 个用例失败: {', '.join(FAILED)}")
+        return 1
+    print("全部通过")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

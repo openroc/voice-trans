@@ -1,0 +1,6 @@
+# 行尾统一: 仓库内存 LF, 检出也是 LF(Windows 上编辑器的 CRLF 会在提交时被归一化)
+* text=auto eol=lf
+
+# Windows 脚本: cmd / PowerShell 5.1 对 CRLF 更稳
+*.bat text eol=crlf
+*.ps1 text eol=crlf

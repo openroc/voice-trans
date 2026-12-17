@@ -1,0 +1,19 @@
+# python
+__pycache__/
+*.py[cod]
+.venv/
+
+# 模型/第三方运行时(体积大, 不入库)
+models/
+tools/crispasr/
+tools/crispasr-src/
+
+# 运行时产物
+out*.wav
+tools/latency.csv
+tools/firered_server.log
+tools/llama_server_*.log
+tools/llama_server_*.out
+
+# 本地备份
+poc.bak.py
