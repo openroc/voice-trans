@@ -47,25 +47,29 @@ def _dev_label(idx, name):
 
 
 class App:
-    def __init__(self, root):
+    def __init__(self, root, config_path=None):
         self.root = root
         root.title("vt — 中文语音→英文语音")
         root.geometry("1000x660")
         root.minsize(900, 560)
 
-        self.cfg, self.cfg_note = cfgmod.load_config()
+        self.config_path = config_path or cfgmod.CONFIG_PATH
+        self.cfg, self.cfg_note = cfgmod.load_config(self.config_path)
         self.vars = {}
         self.proc = None
         self.stop_file = None
         self._ready = False
+        self._suspend = False        # 程序化改变量时不要触发自动保存
+        self._autosave_job = None
         self.log_q = queue.Queue()
         self.log_lines = []
 
         self._build()
         self._load_into_form()
         self.refresh_devices(quiet=True)   # 自动填好设备下拉框(失败就静默)
+        self._watch_vars()                 # 界面改了自动存盘
         self._set_status("空闲", "gray")
-        self._log(f"配置: {cfgmod.CONFIG_PATH}"
+        self._log(f"配置: {self.config_path}"
                   + (f"  ({self.cfg_note})" if self.cfg_note else ""))
         self._log(f"Python: {sys.executable}")
         root.protocol("WM_DELETE_WINDOW", self.on_close)
@@ -299,7 +303,13 @@ class App:
     def _load_into_form(self):
         """配置 dict -> 界面."""
         c = self.cfg
+        self._suspend = True
+        try:
+            self._fill_form(c)
+        finally:
+            self._suspend = False
 
+    def _fill_form(self, c):
         def setv(key, value):
             v = self.vars.get(key)
             if v is not None:
@@ -411,17 +421,49 @@ class App:
     def save_config(self):
         self.cfg = self.collect()
         try:
-            path = cfgmod.save_config(self.cfg)
+            path = cfgmod.save_config(self.cfg, self.config_path)
         except OSError as e:
             messagebox.showerror("保存配置", str(e))
             return
         self._log(f"配置已保存: {path}")
 
     def reload_config(self):
-        cfg, note = cfgmod.load_config()
+        cfg, note = cfgmod.load_config(self.config_path)
         self.cfg = cfg
         self._load_into_form()
         self._log("配置已重新加载" + (f" ({note})" if note else ""))
+
+    # ------------------------------------------------------------------ 自动存盘
+    def _watch_vars(self):
+        """界面上的值一变就自动存盘(防抖), 免得选好了忘记点保存。"""
+        for var in self.vars.values():
+            try:
+                var.trace_add("write", self._on_var_changed)
+            except Exception:
+                pass
+
+    def _on_var_changed(self, *args):
+        if self._suspend:
+            return
+        if self._autosave_job is not None:
+            try:
+                self.root.after_cancel(self._autosave_job)
+            except Exception:
+                pass
+        self._autosave_job = self.root.after(800, self._autosave)
+
+    def _autosave(self):
+        self._autosave_job = None
+        cfg = self.collect()
+        if cfg == self.cfg:          # 实际没变(比如刷新设备重新贴标签)
+            return
+        try:
+            cfgmod.save_config(cfg, self.config_path)
+        except OSError as e:
+            self._log(f"自动保存失败: {e}", "err")
+            return
+        self.cfg = cfg
+        self._log("配置已自动保存(下次启动生效)")
 
     # ------------------------------------------------------------------ 运行
     def start(self):

@@ -478,6 +478,52 @@ def test_gui_smoke():
             pass
 
 
+def test_gui_autosave():
+    """界面改了自动存盘(防抖 ~0.8s); 用临时配置文件, 别碰真的 config.toml"""
+    try:
+        import tkinter as tk
+    except ImportError:
+        print("skip  自动存盘: 没装 tkinter")
+        return
+    try:
+        root = tk.Tk()
+    except Exception as e:
+        print(f"skip  自动存盘: 建不了窗口({e})")
+        return
+    tmpdir = tempfile.mkdtemp()
+    path = os.path.join(tmpdir, "config.toml")
+    try:
+        sys.path.insert(0, os.path.join(ROOT, "vt"))
+        from vt import config as vc
+        from vt import gui
+        app = gui.App(root, config_path=path)
+
+        app.vars["audio.mic"].set("7")
+        t0 = time.time()
+        while time.time() - t0 < 1.6:      # 等防抖 + 存盘
+            root.update()
+            time.sleep(0.05)
+        saved, note = vc.load_config(path)
+        check("界面改动会自动存盘", saved["audio"]["mic"] == 7,
+              str(saved["audio"]["mic"]))
+
+        # 实际没变就不该动文件(比如刷新设备重新贴标签)
+        mtime = os.path.getmtime(path)
+        app.refresh_devices(quiet=True)
+        t0 = time.time()
+        while time.time() - t0 < 1.2:
+            root.update()
+            time.sleep(0.05)
+        check("没实质变化时不重写配置文件",
+              os.path.getmtime(path) == mtime,
+              "mtime 变了")
+    finally:
+        try:
+            root.destroy()
+        except Exception:
+            pass
+
+
 def main():
     tests = [
         test_firered_exe_explicit_path,
@@ -500,6 +546,7 @@ def main():
         test_args_to_cli,
         test_dev_label_parse,
         test_gui_smoke,
+        test_gui_autosave,
     ]
     for t in tests:
         try:

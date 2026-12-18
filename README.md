@@ -52,6 +52,7 @@ voice-trans/
 （界面只是拼命令 + 起子进程 + 收日志），所以 `poc.py` 依然可以单独跑，`run.ps1` 也照旧。
 
 - **配置**：`config.toml`（本机文件，不入库；示例见 `config.example.toml`）。优先级：界面上的值 > `config.toml` > 程序默认值。
+  界面上改一下（约 0.8s 后）就自动存盘，不用手动点「保存配置」；值没实质变化时不会重写文件。
 - **Doctor**：检查依赖、模型文件、设备编号、llama-server、残留 crispasr、端口占用；
   「启动 llama-server」按钮会用 WMI 拉起服务（避开 job object 连带清理，见下文「GPU 翻译方案」）。
 - **停止**：界面点停止会写一个停止信号文件，`poc.py` 看到后走正常的清理路径（收掉 crispasr、释放声卡），
