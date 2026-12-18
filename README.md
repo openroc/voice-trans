@@ -44,6 +44,9 @@ voice-trans/
 .venv\Scripts\python.exe -m vt devices         # 列出音频设备
 ```
 
+> `vt.cmd` 也能在 cmd 里跑（`vt.cmd doctor`），但它的输出按 cmd 的代码页（cp936）编码，
+> 被 PowerShell 管道接住时可能显示乱码——在 PowerShell 里直接用 `python -m vt ...` 就行。
+
 窗口里能切 ASR/翻译后端、麦克风与输出设备、端点参数、TTS 音色，改完点「保存配置」，
 下次打开沿用上次。核心链路仍是 `poc.py`（界面只是拼命令 + 起子进程 + 收日志），
 所以 `poc.py` 依然可以单独跑，`run.ps1` 也照旧。
