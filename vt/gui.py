@@ -89,6 +89,7 @@ class App:
         self._log(f"Python: {sys.executable}")
         root.protocol("WM_DELETE_WINDOW", self.on_close)
         root.after(100, self._tray_poll)   # 心跳: 让 Tk 醒着泵托盘消息
+        root.after(120, self._pump)        # 把子进程输出刷到日志框
 
     # ------------------------------------------------------------------ 界面
     def _build(self):
@@ -111,6 +112,11 @@ class App:
         ttk.Separator(bar, orient="vertical").pack(side="left", fill="y", padx=10)
         ttk.Button(bar, text="保存配置", command=self.save_config).pack(side="left", padx=2)
         ttk.Button(bar, text="重新加载", command=self.reload_config).pack(side="left", padx=2)
+        # 右侧一组: 清空日志(日志面板就在这下面) | 退出
+        # 关窗口只是收进托盘, 想真退出点「退出」
+        ttk.Button(bar, text="退出", command=self.quit).pack(side="right", padx=2)
+        ttk.Separator(bar, orient="vertical").pack(side="right", fill="y", padx=10)
+        ttk.Button(bar, text="清空日志", command=self.clear_log).pack(side="right", padx=2)
 
         body = ttk.PanedWindow(outer, orient="horizontal")
         body.pack(fill="both", expand=True, pady=(8, 0))
@@ -143,7 +149,6 @@ class App:
         self.log.tag_config("err", foreground="#cf222e")
         self.log.tag_config("warn", foreground="#9a6700")
         self.log.tag_config("dim", foreground="#57606a")
-        ttk.Button(right, text="清空日志", command=self.clear_log).pack(anchor="e", pady=(4, 0))
 
     def _var(self, key, default):
         v = tk.StringVar(value=str(default))
@@ -603,9 +608,9 @@ class App:
         """关窗口: 有托盘就收进托盘(继续跑), 没有就真退出。"""
         if self.tray is not None and not self._quitting:
             self.root.withdraw()
-            self._log("已收进托盘(还在跑); 从托盘图标右键可以退出", "warn")
+            self._log("已收进托盘(还在跑); 托盘右键可以退出", "warn")
             return
-        self._quit()
+        self.quit()
 
     # ------------------------------------------------------------------ 托盘
     def _setup_tray(self):
@@ -637,7 +642,7 @@ class App:
             else:
                 self.start()
         elif cmd == traymod.CMD_QUIT:
-            self._quit()
+            self.quit()
 
     def _restore_window(self):
         """从托盘把窗口叫回来, 而且要真的到最前面。"""
@@ -659,17 +664,44 @@ class App:
         except Exception:
             pass
 
-    def _quit(self):
-        self._quitting = True
-        if self.tray:
+    def quit(self):
+        """真退出: 停掉子进程 -> 收托盘图标 -> 销毁窗口。
+
+        关窗口(X)只是收进托盘, 链路继续跑; 想结束这个程序点界面上的「退出」
+        (或托盘右键菜单里的「退出」)。走的是和「停止」一样的干净路径: 写
+        停止信号文件让 poc.py 自己收尾(收 crispasr / 释放声卡)。
+
+        任何一步出错都还是要关掉窗口, 并且不能把子进程留在后台跑着。
+        """
+        running = self.proc is not None and self.proc.poll() is None
+        try:
+            if running:
+                self._set_status("正在退出 …", LEVEL_COLOR[doc.WARN])
+                try:
+                    self.root.update_idletasks()   # 先把状态刷出来(下面要阻塞几秒)
+                except Exception:
+                    pass
+            if self.tray:
+                try:
+                    self.tray.remove()
+                except Exception:
+                    pass
+                self.tray = None
+            if running:
+                try:
+                    self.stop()
+                except Exception as e:
+                    self._log(f"停止时出错: {e}", "err")
+                    try:
+                        self.proc.kill()
+                    except Exception:
+                        pass
+        finally:
+            self._quitting = True
             try:
-                self.tray.remove()
+                self.root.destroy()
             except Exception:
                 pass
-            self.tray = None
-        if self.proc and self.proc.poll() is None:
-            self.stop()
-        self.root.destroy()
 
     # ------------------------------------------------------------------ 输出
     def _set_status(self, text, color):
@@ -683,7 +715,10 @@ class App:
 
     def clear_log(self):
         self.log_lines = []
+        # 日志框刷过之后是 disabled 的, 直接 delete 会抛 TclError(按钮等于没用)
+        self.log.configure(state="normal")
         self.log.delete("1.0", "end")
+        self.log.configure(state="disabled")
 
     def _pump(self):
         """把子进程输出刷到日志框(定时调用)."""
@@ -712,7 +747,9 @@ class App:
             elif "warn" in low or "warning" in low:
                 tag = "warn"
             self._log(item, tag)
-        if changed:
+        if changed or self.log_lines:
+            # 光有子进程输出才刷是不够的: 启动时那几行(配置路径/Python/托盘就绪)
+            # 会一直挂着刷不出来, 日志框看着是空的
             self._flush_log()
         self.root.after(120, self._pump)
 
@@ -730,5 +767,4 @@ class App:
 def main():
     root = tk.Tk()
     app = App(root)
-    root.after(120, app._pump)
     root.mainloop()

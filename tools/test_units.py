@@ -566,6 +566,24 @@ def test_no_console_window():
         k.CloseHandle(h)
         return buf.value
 
+    def gui_window_pids():
+        """界面的顶层窗口 -> 进程号(用来收掉自己拉起来的那个 GUI)"""
+        out = set()
+
+        def cb(hwnd, lparam):
+            if not u.IsWindowVisible(hwnd):
+                return True
+            ttl = ctypes.create_unicode_buffer(256)
+            u.GetWindowTextW(hwnd, ttl, 256)
+            if "中文语音" in ttl.value:
+                pid = wintypes.DWORD()
+                u.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                out.add(pid.value)
+            return True
+
+        u.EnumWindows(EnumWindowsProc(cb), 0)
+        return out
+
     # 1) venv 里的 pythonw.exe 其实是控制台子系统 -> 这正是黑窗口的来源,
     #    所以 vt.cmd 不能用 `start` 拉它, 得走 vt.launcher
     pyw = os.path.join(ROOT, ".venv", "Scripts", "pythonw.exe")
@@ -605,6 +623,7 @@ def test_no_console_window():
 
     # 3) 真跑一次: 拉起 GUI, 看有没有冒出控制台窗口
     before = console_windows()
+    before_win = gui_window_pids()
     proc = subprocess.Popen(
         [sys.executable, "-m", "vt.launcher"], cwd=ROOT,
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -612,7 +631,14 @@ def test_no_console_window():
     proc.wait(timeout=60)
     time.sleep(4)
     new = console_windows() - before
-    # 把新冒出来的 GUI 进程收掉(别留一堆)
+    # 收掉刚拉起来的 GUI(按窗口标题找, 不会误伤用户自己已经开着的那个)。
+    # 不收的话每次跑测试都会留一个 GUI 进程在后台。
+    for pid in gui_window_pids() - before_win:
+        try:
+            os.kill(pid, 9)
+        except OSError:
+            pass
+    # 真冒出来过控制台窗口的话, 连它的宿主一起收掉
     for pid in list(new):
         try:
             os.kill(pid, 9)
@@ -740,6 +766,69 @@ def test_tray():
             pass
 
 
+def test_quit_button():
+    """界面工具栏: 有「退出」和「清空日志」; 点「退出」能干净关掉窗口
+
+    注意: 这个用例会销毁 Tk root, 所以必须排在最后。
+    """
+    try:
+        import tkinter as tk
+        from tkinter import ttk
+    except ImportError:
+        print("skip  退出按钮: 没装 tkinter")
+        return
+    try:
+        root = tk.Tk()
+    except Exception as e:
+        print(f"skip  退出按钮: 建不了窗口({e})")
+        return
+    sys.path.insert(0, os.path.join(ROOT, "vt"))
+    from vt import gui
+    app = gui.App(root, with_tray=False)
+    root.update()
+
+    buttons = {}
+
+    def walk(w):
+        for ch in w.winfo_children():
+            if isinstance(ch, ttk.Button):
+                buttons.setdefault(ch.cget("text"), ch)
+            walk(ch)
+
+    walk(root)
+    check("界面工具栏有「退出」按钮", "退出" in buttons)
+    check("界面工具栏有「清空日志」按钮(不在日志面板下面了)", "清空日志" in buttons)
+
+    # 日志面板下面不该再挂按钮
+    body = root.winfo_children()[0].winfo_children()[1]
+    right = body.winfo_children()[1]
+    check("日志面板下面没有多余按钮",
+          not any(isinstance(c, ttk.Button) for c in right.winfo_children()),
+          str([c.winfo_class() for c in right.winfo_children()]))
+
+    # 日志泵得在跑(否则日志框永远空的, 也判断不出"就绪")
+    t0 = time.time()
+    while time.time() - t0 < 1.5 and not app.log.get("1.0", "end").strip():
+        root.update()
+        time.sleep(0.05)
+    check("日志框里有内容(日志泵在工作)", bool(app.log.get("1.0", "end").strip()))
+
+    if "清空日志" in buttons:
+        buttons["清空日志"].invoke()
+        check("「清空日志」能清空日志框", not app.log.get("1.0", "end").strip())
+
+    if "退出" not in buttons:
+        root.destroy()
+        return
+    buttons["退出"].invoke()
+    try:
+        alive = bool(root.winfo_exists())
+    except Exception:
+        alive = False          # root 没了 -> winfo_exists 会抛 TclError
+    check("点「退出」能关掉窗口", not alive)
+    check("退出后进入 _quitting 状态", app._quitting)
+
+
 def main():
     tests = [
         # 托盘必须第一个跑: 同一个进程里 Tk root 一旦被 destroy, 新 root 就
@@ -768,6 +857,7 @@ def main():
         test_gui_autosave,
         test_no_console_window,
         test_icon_asset,
+        test_quit_button,      # 会销毁 Tk root, 放最后
     ]
     for t in tests:
         try:
