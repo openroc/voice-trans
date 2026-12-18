@@ -20,13 +20,21 @@ shell32 = ctypes.WinDLL("shell32", use_last_error=True)
 WM_NCCREATE = 0x0081
 WM_DESTROY = 0x0002
 WM_COMMAND = 0x0111
+WM_CONTEXTMENU = 0x007B
 WM_LBUTTONUP = 0x0202
+WM_LBUTTONDBLCLK = 0x0203
 WM_RBUTTONUP = 0x0205
+WM_USER = 0x0400
 WM_APP = 0x8000
 WM_TRAY = WM_APP + 1
 
+# NOTIFYICON_VERSION_4 下 shell 额外会发这些通知
+NIN_SELECT = WM_USER + 0        # 鼠标选中后按回车 = "激活" 这个图标
+NIN_KEYSELECT = WM_USER + 1
+
 NIM_ADD, NIM_DELETE, NIM_SETVERSION = 0, 2, 4
 NIF_MESSAGE, NIF_ICON, NIF_TIP = 0x1, 0x2, 0x4
+NIF_SHOWTIP = 0x80               # v4 之后默认不显示系统提示气泡, 想显示得显式要
 NOTIFYICON_VERSION_4 = 4
 
 TPM_RIGHTBUTTON = 0x0002
@@ -140,16 +148,34 @@ class Tray:
         self._icon = None
         self._own_icon = False
         self._cmds = []           # 待处理的命令(队列, 免得后一条把前一条盖掉)
-        self._cls_name = "VtTrayWindow"
+        # 窗口类名要每个实例唯一: 同名类只能注册一次, 第二次 RegisterClassW
+        # 会被忽略, 于是新窗口还是跑老实例的 WNDPROC, 命令就发到别人那儿去了
+        self._cls_name = "VtTrayWindow_%08x" % (id(self) & 0xFFFFFFFF)
         self._wndproc = None      # 必须留住, 否则被 GC 后回调会崩
         self._cls = None
 
     # ------------------------------------------------------------------ 建立
+    def _classify(self, lparam):
+        """把 shell 给的 lParam 翻译成 "open" / "menu" / None。
+
+        NOTIFYICON_VERSION_4 的坑: 事件码在 LOWORD(lParam), 图标 ID 在
+        HIWORD(lParam)。所以 lParam 不是 WM_LBUTTONUP 本身, 而是
+        (uID << 16) | WM_LBUTTONUP —— 直接拿 lparam 比对永远匹配不上,
+        表现就是"点托盘图标没反应"。
+        """
+        ev = lparam & 0xFFFF
+        if ev in (WM_RBUTTONUP, WM_CONTEXTMENU):
+            return "menu"       # v4 之后右键发的是 WM_CONTEXTMENU
+        if ev in (WM_LBUTTONUP, WM_LBUTTONDBLCLK, NIN_SELECT, NIN_KEYSELECT):
+            return "open"       # 点一下 / 双击 / 回车激活
+        return None
+
     def _wnd_proc(self, hwnd, msg, wparam, lparam):
         if msg == WM_TRAY:
-            if lparam == WM_RBUTTONUP:
+            kind = self._classify(lparam)
+            if kind == "menu":
                 self._show_menu()
-            elif lparam == WM_LBUTTONUP:
+            elif kind == "open":
                 self._cmds.append(CMD_OPEN)
         elif msg == WM_COMMAND:
             self._cmds.append(int(wparam) & 0xFFFF)
@@ -194,7 +220,7 @@ class Tray:
         nid.cbSize = ctypes.sizeof(NOTIFYICONDATAW)
         nid.hWnd = self.hwnd
         nid.uID = 1
-        nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP
+        nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP
         nid.uCallbackMessage = WM_TRAY
         self._icon = self._load_icon()
         nid.hIcon = self._icon
@@ -270,3 +296,50 @@ class Tray:
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 kernel32.GetModuleHandleW.restype = wintypes.HMODULE
 kernel32.GetModuleHandleW.argtypes = [wintypes.LPCWSTR]
+kernel32.GetCurrentThreadId.restype = wintypes.DWORD
+
+user32.GetForegroundWindow.restype = wintypes.HWND
+user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+user32.AttachThreadInput.argtypes = [wintypes.DWORD, wintypes.DWORD, wintypes.BOOL]
+user32.SetForegroundWindow.argtypes = [wintypes.HWND]
+user32.SetForegroundWindow.restype = wintypes.BOOL
+user32.BringWindowToTop.argtypes = [wintypes.HWND]
+user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+                                ctypes.c_int, ctypes.c_int, wintypes.UINT]
+user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+
+SW_RESTORE = 9
+HWND_TOP = 0
+SWP_NOSIZE = 0x0001
+SWP_NOMOVE = 0x0002
+SWP_SHOWWINDOW = 0x0040
+
+
+def force_foreground(hwnd):
+    """把顶层窗口拉到最前面并给焦点。
+
+    坑: 点托盘图标时鼠标输入是 shell(explorer) 拿到的, 我们这个进程没有
+    "最后一次输入"的资格, 系统会拒绝 SetForegroundWindow / BringWindowToTop。
+    于是窗口虽然恢复了(deiconify 成功), 却压在别的窗口底下, 看着像没反应。
+    解法: AttachThreadInput 临时把我们的线程和前台线程挂到一起, 再抢前台。
+
+    注意 hwnd 必须是**顶层**窗口(Tk 里用 root.wm_frame()), winfo_id() 拿到
+    的是子窗口, 对它调 SetForegroundWindow 是无效的。
+    """
+    if not hwnd:
+        return False
+    fg = user32.GetForegroundWindow()
+    fg_tid = user32.GetWindowThreadProcessId(fg, None) if fg else 0
+    cur_tid = kernel32.GetCurrentThreadId()
+    attached = False
+    if fg_tid and fg_tid != cur_tid:
+        attached = bool(user32.AttachThreadInput(cur_tid, fg_tid, True))
+    try:
+        user32.ShowWindow(hwnd, SW_RESTORE)
+        user32.BringWindowToTop(hwnd)
+        user32.SetWindowPos(hwnd, wintypes.HWND(HWND_TOP), 0, 0, 0, 0,
+                            SWP_NOSIZE | SWP_NOMOVE | SWP_SHOWWINDOW)
+        return bool(user32.SetForegroundWindow(hwnd))
+    finally:
+        if attached:
+            user32.AttachThreadInput(cur_tid, fg_tid, False)

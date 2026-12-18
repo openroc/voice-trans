@@ -66,6 +66,10 @@ voice-trans/
 - **托盘**：关窗口不是退出，而是收进系统托盘（实时链路继续跑）。托盘图标右键有
   「打开界面 / 开始·停止 / 退出」，**要真正退出得点托盘菜单里的「退出」**。
   托盘用 `ctypes` 直接调 Win32 实现（`Shell_NotifyIcon` + message-only 窗口），不引第三方依赖。
+  > 坑：设了 `NOTIFYICON_VERSION_4` 之后，shell 发来的事件码在 `LOWORD(lParam)`、
+  > 图标 ID 在 `HIWORD(lParam)`，右键发的还是 `WM_CONTEXTMENU` 而不是 `WM_RBUTTONUP`。
+  > 按 `lparam == WM_LBUTTONUP` 精确比对永远匹配不上 —— 表现就是「点托盘图标没反应」。
+  > 见 `vt/tray.py` 的 `_classify()`。
 - **图标**：托盘和窗口标题栏用的是仓库里的 `vt/assets/vt.ico`（自己画的圆角蓝底麦克风）。
   改样式的话编辑 `tools/make_icon.py` 再跑一次即可（纯 stdlib 手搓 PNG/ICO，不引 Pillow）。
 

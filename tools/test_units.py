@@ -679,6 +679,38 @@ def test_tray():
                 time.sleep(0.05)
             check("托盘消息能泵到窗口过程", traymod.CMD_OPEN in got, str(got))
             check("托盘命令按队列保留(不被覆盖)", traymod.CMD_QUIT in got, str(got))
+
+            # NOTIFYICON_VERSION_4 的格式: 事件码在 LOWORD(lParam), 图标 ID 在
+            # HIWORD(lParam)。shell 真发过来的是 (uID<<16)|事件, 所以拿
+            # lparam 直接比对 WM_LBUTTONUP 永远匹配不上 -> "点图标没反应"。
+            check("v4 左键((uID<<16)|WM_LBUTTONUP) 认得出",
+                  t._classify((1 << 16) | traymod.WM_LBUTTONUP) == "open")
+            check("v4 右键((uID<<16)|WM_CONTEXTMENU) 认得出",
+                  t._classify((1 << 16) | traymod.WM_CONTEXTMENU) == "menu")
+            check("v4 的 NIN_SELECT 也算点开",
+                  t._classify((1 << 16) | traymod.NIN_SELECT) == "open")
+            check("键盘回车激活(NIN_KEYSELECT)也算点开",
+                  t._classify((1 << 16) | traymod.NIN_KEYSELECT) == "open")
+            check("老式 v1-v3 格式也认得出",
+                  t._classify(traymod.WM_LBUTTONUP) == "open")
+
+            # 端到端: 按 v4 的真实格式投递一次, 应该能唤出界面
+            got2 = []
+            t2 = traymod.Tray(tip="vt-test2", on_command=got2.append)
+            if t2.add():
+                try:
+                    u.PostMessageW(t2.hwnd, traymod.WM_TRAY, 0,
+                                   (1 << 16) | traymod.WM_LBUTTONUP)
+                    t0 = time.time()
+                    while time.time() - t0 < 3 and not got2:
+                        root.update()
+                        t2.poll()
+                        time.sleep(0.05)
+                    check("按 v4 格式点图标能唤出界面",
+                          traymod.CMD_OPEN in got2, str(got2))
+                finally:
+                    t2.remove()
+
             # 菜单能构建(3 项 + 1 分隔线); 真正弹出是模态的, 只能靠人工点
             hmenu = t._build_menu()
             n = traymod.user32.GetMenuItemCount(hmenu)

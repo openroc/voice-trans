@@ -630,12 +630,7 @@ class App:
 
     def _tray_cmd(self, cmd):
         if cmd == traymod.CMD_OPEN:
-            self.root.deiconify()
-            self.root.lift()
-            try:
-                self.root.focus_force()
-            except Exception:
-                pass
+            self._restore_window()
         elif cmd == traymod.CMD_TOGGLE:
             if self.proc and self.proc.poll() is None:
                 self.stop()
@@ -643,6 +638,26 @@ class App:
                 self.start()
         elif cmd == traymod.CMD_QUIT:
             self._quit()
+
+    def _restore_window(self):
+        """从托盘把窗口叫回来, 而且要真的到最前面。"""
+        self.root.deiconify()
+        self.root.lift()
+        try:
+            self.root.update_idletasks()
+        except Exception:
+            pass
+        if traymod is not None:
+            try:
+                # 顶层 HWND 用 wm_frame(); winfo_id() 拿到的是 TkChild, 对它
+                # 调 SetForegroundWindow 不管用
+                traymod.force_foreground(int(self.root.wm_frame(), 16))
+            except Exception:
+                pass
+        try:
+            self.root.focus_force()
+        except Exception:
+            pass
 
     def _quit(self):
         self._quitting = True
