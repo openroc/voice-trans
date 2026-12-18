@@ -78,6 +78,12 @@ class App:
         self._watch_vars()                 # 界面改了自动存盘
         self._setup_tray()
         self._set_status("空闲", "gray")
+        try:                       # 窗口/任务栏也用同一个图标
+            ico = os.path.join(ROOT, "vt", "assets", "vt.ico")
+            if os.path.isfile(ico):
+                root.iconbitmap(ico)
+        except Exception:
+            pass
         self._log(f"配置: {self.config_path}"
                   + (f"  ({self.cfg_note})" if self.cfg_note else ""))
         self._log(f"Python: {sys.executable}")

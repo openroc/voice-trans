@@ -524,6 +524,28 @@ def test_gui_autosave():
             pass
 
 
+def test_icon_asset():
+    """托盘/窗口图标得在仓库里, 且是合法 ICO(多尺寸 + PNG 数据)"""
+    import struct
+    path = os.path.join(ROOT, "vt", "assets", "vt.ico")
+    check("图标文件在仓库里", os.path.isfile(path), path)
+    if not os.path.isfile(path):
+        return
+    d = open(path, "rb").read()
+    res, typ, n = struct.unpack("<HHH", d[:6])
+    check("ICO 头合法", res == 0 and typ == 1 and n >= 3, f"{res},{typ},{n}")
+    sizes, all_png = [], True
+    for i in range(n):
+        off = 6 + 16 * i
+        w = d[off] or 256
+        size, offset = struct.unpack("<II", d[off + 8:off + 16])
+        sizes.append(w)
+        if d[offset:offset + 8] != b"\x89PNG\r\n\x1a\n":
+            all_png = False
+    check("ICO 含多种尺寸", len(set(sizes)) >= 3, str(sizes))
+    check("ICO 每张图都是 PNG", all_png)
+
+
 def test_tray():
     """托盘: 消息能泵到窗口过程、命令能排队、关窗口收进托盘(不支持就跳过)"""
     try:
@@ -614,6 +636,7 @@ def main():
         test_dev_label_parse,
         test_gui_smoke,
         test_gui_autosave,
+        test_icon_asset,
     ]
     for t in tests:
         try:

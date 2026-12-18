@@ -9,7 +9,10 @@
 - 只能靠 ctypes 的原因: 本机没有 pywin32, 也不想为了个图标装 pystray。
 """
 import ctypes
+import os
 from ctypes import wintypes
+
+ICON_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets", "vt.ico")
 
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 shell32 = ctypes.WinDLL("shell32", use_last_error=True)
@@ -34,6 +37,8 @@ MF_SEPARATOR = 0x0800
 
 IDI_APPLICATION = "IDI_APPLICATION"      # 按资源名传(等价于 MAKEINTRESOURCE(32512))
 IDC_ARROW = "IDC_ARROW"
+IMAGE_ICON = 1
+LR_LOADFROMFILE = 0x0010
 HWND_MESSAGE = wintypes.HWND(-3)
 
 CMD_OPEN = 1001
@@ -96,6 +101,10 @@ user32.LoadCursorW.restype = wintypes.HANDLE
 user32.LoadCursorW.argtypes = [wintypes.HINSTANCE, wintypes.LPCWSTR]
 user32.LoadIconW.restype = wintypes.HICON
 user32.LoadIconW.argtypes = [wintypes.HINSTANCE, wintypes.LPCWSTR]
+user32.LoadImageW.restype = wintypes.HICON
+user32.LoadImageW.argtypes = [wintypes.HINSTANCE, wintypes.LPCWSTR, wintypes.UINT,
+                              ctypes.c_int, ctypes.c_int, wintypes.UINT]
+user32.DestroyIcon.argtypes = [wintypes.HICON]
 user32.DestroyWindow.argtypes = [wintypes.HWND]
 user32.PostMessageW.argtypes = [wintypes.HWND, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM]
 user32.PostMessageW.restype = wintypes.BOOL
@@ -128,6 +137,8 @@ class Tray:
         self.on_command = on_command
         self.hwnd = None
         self._nid = None
+        self._icon = None
+        self._own_icon = False
         self._cmds = []           # 待处理的命令(队列, 免得后一条把前一条盖掉)
         self._cls_name = "VtTrayWindow"
         self._wndproc = None      # 必须留住, 否则被 GC 后回调会崩
@@ -167,6 +178,15 @@ class Tray:
         return bool(self.hwnd)
 
     # ------------------------------------------------------------------ 图标
+    def _load_icon(self):
+        """优先用仓库里的 vt.ico, 加载不到就用系统默认图标。"""
+        if os.path.isfile(ICON_PATH):
+            h = user32.LoadImageW(None, ICON_PATH, IMAGE_ICON, 0, 0, LR_LOADFROMFILE)
+            if h:
+                self._own_icon = True
+                return h
+        return user32.LoadIconW(None, IDI_APPLICATION)
+
     def add(self):
         if self.hwnd is None and not self._create_window():
             return False
@@ -176,7 +196,8 @@ class Tray:
         nid.uID = 1
         nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP
         nid.uCallbackMessage = WM_TRAY
-        nid.hIcon = user32.LoadIconW(None, IDI_APPLICATION)
+        self._icon = self._load_icon()
+        nid.hIcon = self._icon
         nid.szTip = self.tip[:127]
         self._nid = nid
         if not shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(nid)):
@@ -208,6 +229,10 @@ class Tray:
         if self.hwnd:
             user32.DestroyWindow(self.hwnd)
             self.hwnd = None
+        if self._own_icon and self._icon:
+            user32.DestroyIcon(self._icon)
+            self._icon = None
+            self._own_icon = False
 
     # ------------------------------------------------------------------ 菜单
     def _build_menu(self):
