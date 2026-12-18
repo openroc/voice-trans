@@ -424,6 +424,21 @@ def test_args_to_cli():
     check("ASR=firered 时也传 endpoint 参数", "--endpoint-silence" in argv, str(argv))
 
 
+def test_dev_label_parse():
+    """设备下拉框的显示串 <-> 编号: 只看开头数字, 名字里带横杠/括号也不影响"""
+    sys.path.insert(0, os.path.join(ROOT, "vt"))
+    from vt import gui
+    check("设备显示串能解析出编号",
+          gui._dev_parse("60 — Microphone (USB microphone)") == 60,
+          str(gui._dev_parse("60 — Microphone (USB microphone)")))
+    check("纯编号也能解析", gui._dev_parse("12") == 12)
+    check("系统默认 -> None", gui._dev_parse(gui.DEV_DEFAULT) is None)
+    check("空串 -> None", gui._dev_parse("") is None)
+    check("名字里带横杠不影响解析",
+          gui._dev_parse("7 — CABLE Input (VB-Audio Virtual Cable)") == 7)
+    check("非法输入不炸", gui._dev_parse("abc") is None)
+
+
 def test_gui_smoke():
     """GUI 能不能建起来、变量和配置能不能对上(没有显示环境就跳过)"""
     try:
@@ -447,6 +462,15 @@ def test_gui_smoke():
               cfg["asr"]["backend"] == "sherpa" and cfg["audio"]["mic"] == 12,
               str((cfg["asr"]["backend"], cfg["audio"]["mic"])))
         check("GUI 起来后有日志输出", len(app.log_lines) > 0)
+        # 设备下拉框: 选了带名字的显示串, 收回来的还得是编号
+        app.vars["audio.out_device"].set("56 — Voicemeeter Input (VB-Audio)")
+        check("设备显示串能收回编号",
+              app.collect()["audio"]["out_device"] == 56,
+              str(app.collect()["audio"]["out_device"]))
+        app.vars["audio.out_device"].set(gui.DEV_DEFAULT)
+        check("设备选系统默认 -> None",
+              app.collect()["audio"]["out_device"] is None)
+        check("设备下拉框有候选", len(app.mic_cb["values"]) >= 1)
     finally:
         try:
             root.destroy()
@@ -474,6 +498,7 @@ def main():
         test_make_asr_passes_rule1,
         test_config_roundtrip,
         test_args_to_cli,
+        test_dev_label_parse,
         test_gui_smoke,
     ]
     for t in tests:

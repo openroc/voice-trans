@@ -1286,10 +1286,25 @@ def _start_stop_file_watcher(stop_flag):
 def run_live(args):
     asr = None
     rec = None
+    # 停止信号必须从最早就有人听: 启动阶段(make_asr 要拉起 crispasr、加载模型,
+    # 可能十几秒)也要能停下来, 否则只能被硬杀, 进程里的清理代码不会执行
+    stop_flag = threading.Event()
+    global LIVE_STOP
+    LIVE_STOP = stop_flag
+    _start_stop_file_watcher(stop_flag)
     try:
         asr = make_asr(args)
+        if stop_flag.is_set():
+            print("启动阶段收到停止信号, 退出")
+            return
         tr = make_translator(args)
+        if stop_flag.is_set():
+            print("启动阶段收到停止信号, 退出")
+            return
         tts = Tts(model_dir=args.tts_model_dir)
+        if stop_flag.is_set():
+            print("启动阶段收到停止信号, 退出")
+            return
         print(f"[mic] device={args.mic if args.mic is not None else 'default'}")
         print(f"[out] device={args.out_device if args.out_device is not None else 'default'}")
         mode = "抢话(--barge-in)" if args.barge_in else "半双工(播报时丢弃麦克风)"
@@ -1302,11 +1317,7 @@ def run_live(args):
         audio_q = queue.Queue()
         jobs = queue.Queue()
         playing = threading.Event()
-        stop_flag = threading.Event()
         rec = LatencyRecorder(getattr(args, "latency_csv", None))
-        global LIVE_STOP
-        LIVE_STOP = stop_flag
-        _start_stop_file_watcher(stop_flag)
 
         def on_audio(indata, frames, time_info, status):
             audio_q.put(indata[:, 0].copy())

@@ -9,6 +9,7 @@
 """
 import os
 import queue
+import re
 import signal
 import subprocess
 import sys
@@ -25,6 +26,25 @@ ROOT = cfgmod.ROOT
 
 LEVEL_COLOR = {doc.OK: "#1a7f37", doc.WARN: "#9a6700", doc.ERROR: "#cf222e"}
 
+DEV_DEFAULT = "系统默认"
+
+
+def _dev_parse(s):
+    """下拉框里的一行文字 -> 设备编号(int); 空/系统默认 -> None(用系统默认)。
+
+    只看开头的数字, 所以 "60 - Microphone (USB microphone)" 和 "60" 都能解析,
+    设备名里带横杠/括号也不影响。
+    """
+    s = (s or "").strip()
+    if not s or s == DEV_DEFAULT:
+        return None
+    m = re.match(r"^(\d+)", s)
+    return int(m.group(1)) if m else None
+
+
+def _dev_label(idx, name):
+    return f"{idx} — {name}"
+
 
 class App:
     def __init__(self, root):
@@ -37,11 +57,13 @@ class App:
         self.vars = {}
         self.proc = None
         self.stop_file = None
+        self._ready = False
         self.log_q = queue.Queue()
         self.log_lines = []
 
         self._build()
         self._load_into_form()
+        self.refresh_devices(quiet=True)   # 自动填好设备下拉框(失败就静默)
         self._set_status("空闲", "gray")
         self._log(f"配置: {cfgmod.CONFIG_PATH}"
                   + (f"  ({self.cfg_note})" if self.cfg_note else ""))
@@ -184,12 +206,21 @@ class App:
         au = self.cfg["audio"]
         t = self.cfg["tts"]
         r = 0
-        r = self._row(p, r, "输入设备编号", self._var("audio.mic", au["mic"] if au["mic"] is not None else ""))
-        r = self._row(p, r, "输出设备编号", self._var("audio.out_device",
-                                                  au["out_device"] if au["out_device"] is not None else ""))
+        self.vars["audio.mic"] = tk.StringVar(value=DEV_DEFAULT)
+        ttk.Label(p, text="输入设备").grid(row=r, column=0, sticky="w", pady=3)
+        self.mic_cb = ttk.Combobox(p, textvariable=self.vars["audio.mic"],
+                                   state="normal", width=52)
+        self.mic_cb.grid(row=r, column=1, sticky="ew", pady=3)
+        r += 1
+        self.vars["audio.out_device"] = tk.StringVar(value=DEV_DEFAULT)
+        ttk.Label(p, text="输出设备").grid(row=r, column=0, sticky="w", pady=3)
+        self.out_cb = ttk.Combobox(p, textvariable=self.vars["audio.out_device"],
+                                   state="normal", width=52)
+        self.out_cb.grid(row=r, column=1, sticky="ew", pady=3)
+        r += 1
         ttk.Button(p, text="刷新设备", command=self.refresh_devices).grid(row=r, column=0, sticky="w", pady=3)
         r += 1
-        self.dev_list = tk.Text(p, height=7, font=("Consolas", 8), state="disabled")
+        self.dev_list = tk.Text(p, height=6, font=("Consolas", 8), state="disabled")
         self.dev_list.grid(row=r, column=0, columnspan=2, sticky="ew", pady=(2, 8))
         r += 1
         r = self._row(p, r, "TTS 音色目录", self._var("tts.model_dir", t["model_dir"]), width=44)
@@ -203,8 +234,8 @@ class App:
         r = self._row(p, r, "延时 CSV(空=不写)", self._var("run.latency_csv", self.cfg["run"]["latency_csv"]))
         ttk.Button(p, text="…", width=3,
                    command=lambda: self._pick_file("run.latency_csv", save=True)).grid(row=r - 1, column=2)
-        ttk.Label(p, text="设备编号留空 = 系统默认; 虚拟麦克风用 CABLE Input 的编号",
-                  style="hint.TLabel").grid(
+        ttk.Label(p, text="设备可下拉选, 也能手填编号; 系统默认 = 留给系统决定; "
+                          "虚拟麦克风选 CABLE Input", style="hint.TLabel").grid(
             row=r, column=0, columnspan=2, sticky="w")
 
     # ------------------------------------------------------------------ 读配置
@@ -257,8 +288,8 @@ class App:
         cfg["llama_server"]["exe"] = (self._get("llama_server.exe") or "").strip()
         cfg["llama_server"]["model"] = (self._get("llama_server.model") or "").strip()
         cfg["llama_server"]["port"] = self._get_int("llama_server.port", 8090)
-        cfg["audio"]["mic"] = self._get_int("audio.mic", None)
-        cfg["audio"]["out_device"] = self._get_int("audio.out_device", None)
+        cfg["audio"]["mic"] = _dev_parse(self._get("audio.mic"))
+        cfg["audio"]["out_device"] = _dev_parse(self._get("audio.out_device"))
         cfg["audio"]["barge_in"] = self._get_bool("audio.barge_in")
         cfg["audio"]["barge_rms"] = self._get_num("audio.barge_rms", 0.012)
         cfg["tts"]["model_dir"] = (self._get("tts.model_dir") or "").strip()
@@ -294,8 +325,9 @@ class App:
         setv("llama_server.exe", c["llama_server"]["exe"])
         setv("llama_server.model", c["llama_server"]["model"])
         setv("llama_server.port", c["llama_server"]["port"])
-        setv("audio.mic", c["audio"]["mic"])
-        setv("audio.out_device", c["audio"]["out_device"])
+        setv("audio.mic", DEV_DEFAULT if c["audio"]["mic"] is None else c["audio"]["mic"])
+        setv("audio.out_device",
+             DEV_DEFAULT if c["audio"]["out_device"] is None else c["audio"]["out_device"])
         setv("audio.barge_in", c["audio"]["barge_in"])
         setv("audio.barge_rms", c["audio"]["barge_rms"])
         setv("tts.model_dir", c["tts"]["model_dir"])
@@ -315,21 +347,46 @@ class App:
         if p:
             self.vars[key].set(p)
 
-    def refresh_devices(self):
+    def refresh_devices(self, quiet=False):
+        """重新枚举音频设备, 填进两个下拉框(当前选择尽量保住)."""
         try:
             import sounddevice as sd
             devs = sd.query_devices()
         except Exception as e:
-            messagebox.showerror("设备", f"枚举失败: {e}")
-            return
+            if not quiet:
+                messagebox.showerror("设备", f"枚举失败: {e}")
+            return False
+        self._devs = devs
+        in_vals, out_vals = [DEV_DEFAULT], [DEV_DEFAULT]
         lines = []
         for i, d in enumerate(devs):
-            lines.append(f"{i:3d}  in={d['max_input_channels']} out={d['max_output_channels']}  {d['name']}")
+            lines.append(f"{i:3d}  in={d['max_input_channels']} "
+                         f"out={d['max_output_channels']}  {d['name']}")
+            if d["max_input_channels"] > 0:
+                in_vals.append(_dev_label(i, d["name"]))
+            if d["max_output_channels"] > 0:
+                out_vals.append(_dev_label(i, d["name"]))
+        self.mic_cb["values"] = in_vals
+        self.out_cb["values"] = out_vals
+        # 把当前选择重新贴回"编号 — 名字"形式; 设备没了就只留编号(doctor 会报出来)
+        for key in ("audio.mic", "audio.out_device"):
+            idx = _dev_parse(self._get(key))
+            self.vars[key].set(self._label_for(idx, devs))
         self.dev_list.configure(state="normal")
         self.dev_list.delete("1.0", "end")
         self.dev_list.insert("1.0", "\n".join(lines))
         self.dev_list.configure(state="disabled")
-        self._log(f"设备: {len(devs)} 个")
+        if not quiet:
+            self._log(f"设备: {len(devs)} 个")
+        return True
+
+    @staticmethod
+    def _label_for(idx, devs):
+        if idx is None:
+            return DEV_DEFAULT
+        if 0 <= idx < len(devs):
+            return _dev_label(idx, devs[idx]["name"])
+        return f"{idx} (设备不存在)"
 
     def do_doctor(self):
         cfg = self.collect()
@@ -402,6 +459,7 @@ class App:
         except OSError:
             pass
         env["VT_STOP_FILE"] = self.stop_file
+        self._ready = False
         self._log("启动: " + " ".join(argv))
         try:
             self.proc = subprocess.Popen(
@@ -434,6 +492,9 @@ class App:
         self._log("停止中 …", "warn")
         proc = self.proc
         stop_file = self.stop_file
+        # 启动阶段(model/ASR 还在加载, 十几秒)停止要多等: poc.py 得先加载完
+        # 才会去看停止信号, 之后才能走正常清理
+        wait = 5 if self._ready else 25
         try:
             # 1) 优雅: 写停止信号文件, 让 poc.py 走 finally 清理(收 crispasr/声卡)
             if stop_file:
@@ -442,14 +503,16 @@ class App:
                         f.write("stop")
                 except OSError as e:
                     self._log(f"写停止信号失败: {e}", "warn")
-            for _ in range(50):          # 等 5s
+            if not self._ready:
+                self._log("还在初始化, 等它加载完再停(最多 %ds)" % wait, "warn")
+            for i in range(wait * 10):      # 等 wait 秒
                 if proc.poll() is not None:
                     self._set_status("空闲", "gray")
                     self._log(f"已退出 (code={proc.returncode})")
                     return
                 time.sleep(0.1)
             # 2) 兜底: CTRL_BREAK, 再不行 terminate / kill
-            self._log("没在 5s 内退出, 发 CTRL_BREAK", "warn")
+            self._log(f"没在 {wait}s 内退出, 发 CTRL_BREAK", "warn")
             try:
                 proc.send_signal(signal.CTRL_BREAK_EVENT)
             except (OSError, ValueError):
@@ -516,6 +579,9 @@ class App:
                 break
             tag = None
             low = item.lower()
+            if item.startswith("[mic]"):
+                # 过了初始化(模型/ASR 都起来了), 之后停止就不用久等
+                self._ready = True
             if "error" in low or "traceback" in low or "err " in low:
                 tag = "err"
             elif "warn" in low or "warning" in low:
