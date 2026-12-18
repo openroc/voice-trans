@@ -22,6 +22,11 @@ from tkinter import filedialog, messagebox, ttk
 from . import config as cfgmod
 from . import doctor as doc
 
+try:                      # 托盘只在 Windows 上有; 其它平台直接没有这个功能
+    from . import tray as traymod
+except Exception:         # pragma: no cover
+    traymod = None
+
 ROOT = cfgmod.ROOT
 
 LEVEL_COLOR = {doc.OK: "#1a7f37", doc.WARN: "#9a6700", doc.ERROR: "#cf222e"}
@@ -47,8 +52,9 @@ def _dev_label(idx, name):
 
 
 class App:
-    def __init__(self, root, config_path=None):
+    def __init__(self, root, config_path=None, with_tray=True):
         self.root = root
+        self.with_tray = with_tray
         root.title("vt — 中文语音→英文语音")
         root.geometry("1000x660")
         root.minsize(900, 560)
@@ -61,6 +67,8 @@ class App:
         self._ready = False
         self._suspend = False        # 程序化改变量时不要触发自动保存
         self._autosave_job = None
+        self._quitting = False
+        self.tray = None
         self.log_q = queue.Queue()
         self.log_lines = []
 
@@ -68,11 +76,13 @@ class App:
         self._load_into_form()
         self.refresh_devices(quiet=True)   # 自动填好设备下拉框(失败就静默)
         self._watch_vars()                 # 界面改了自动存盘
+        self._setup_tray()
         self._set_status("空闲", "gray")
         self._log(f"配置: {self.config_path}"
                   + (f"  ({self.cfg_note})" if self.cfg_note else ""))
         self._log(f"Python: {sys.executable}")
         root.protocol("WM_DELETE_WINDOW", self.on_close)
+        root.after(100, self._tray_poll)   # 心跳: 让 Tk 醒着泵托盘消息
 
     # ------------------------------------------------------------------ 界面
     def _build(self):
@@ -584,9 +594,59 @@ class App:
                 self.stop_file = None
 
     def on_close(self):
+        """关窗口: 有托盘就收进托盘(继续跑), 没有就真退出。"""
+        if self.tray is not None and not self._quitting:
+            self.root.withdraw()
+            self._log("已收进托盘(还在跑); 从托盘图标右键可以退出", "warn")
+            return
+        self._quit()
+
+    # ------------------------------------------------------------------ 托盘
+    def _setup_tray(self):
+        if traymod is None or not self.with_tray:
+            return
+        try:
+            t = traymod.Tray(tip="vt — 中文语音→英文语音", on_command=self._tray_cmd)
+            if t.add():
+                self.tray = t
+                self._log("托盘图标已就绪(关窗口会收进托盘)")
+            else:
+                self._log("托盘图标添加失败, 关窗口将直接退出", "warn")
+        except Exception as e:
+            self._log(f"托盘不可用: {e}", "warn")
+
+    def _tray_poll(self):
+        # 托盘命令在 Win32 回调线程里收到, 这里(主线程)取出来执行
+        if self.tray:
+            self.tray.poll()
+        if not self._quitting:
+            self.root.after(100, self._tray_poll)
+
+    def _tray_cmd(self, cmd):
+        if cmd == traymod.CMD_OPEN:
+            self.root.deiconify()
+            self.root.lift()
+            try:
+                self.root.focus_force()
+            except Exception:
+                pass
+        elif cmd == traymod.CMD_TOGGLE:
+            if self.proc and self.proc.poll() is None:
+                self.stop()
+            else:
+                self.start()
+        elif cmd == traymod.CMD_QUIT:
+            self._quit()
+
+    def _quit(self):
+        self._quitting = True
+        if self.tray:
+            try:
+                self.tray.remove()
+            except Exception:
+                pass
+            self.tray = None
         if self.proc and self.proc.poll() is None:
-            if not messagebox.askokcancel("退出", "正在运行, 要先停掉再退出吗?"):
-                return
             self.stop()
         self.root.destroy()
 
@@ -606,6 +666,8 @@ class App:
 
     def _pump(self):
         """把子进程输出刷到日志框(定时调用)."""
+        if self._quitting:
+            return
         changed = False
         while True:
             try:

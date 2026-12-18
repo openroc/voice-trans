@@ -454,7 +454,7 @@ def test_gui_smoke():
     try:
         sys.path.insert(0, os.path.join(ROOT, "vt"))
         from vt import gui
-        app = gui.App(root)
+        app = gui.App(root, with_tray=False)
         app.vars["asr.backend"].set("sherpa")
         app.vars["audio.mic"].set("12")
         cfg = app.collect()
@@ -496,7 +496,7 @@ def test_gui_autosave():
         sys.path.insert(0, os.path.join(ROOT, "vt"))
         from vt import config as vc
         from vt import gui
-        app = gui.App(root, config_path=path)
+        app = gui.App(root, config_path=path, with_tray=False)
 
         app.vars["audio.mic"].set("7")
         t0 = time.time()
@@ -524,8 +524,75 @@ def test_gui_autosave():
             pass
 
 
+def test_tray():
+    """托盘: 消息能泵到窗口过程、命令能排队、关窗口收进托盘(不支持就跳过)"""
+    try:
+        import tkinter as tk
+    except ImportError:
+        print("skip  托盘: 没装 tkinter")
+        return
+    try:
+        root = tk.Tk()
+    except Exception as e:
+        print(f"skip  托盘: 建不了窗口({e})")
+        return
+    try:
+        sys.path.insert(0, os.path.join(ROOT, "vt"))
+        from vt import tray as traymod
+        if traymod is None:
+            print("skip  托盘: 本平台不支持")
+            return
+        got = []
+        t = traymod.Tray(tip="vt-test", on_command=got.append)
+        if not t.add():
+            print("skip  托盘: 图标添加失败")
+            return
+        try:
+            u = traymod.user32
+            u.PostMessageW(t.hwnd, traymod.WM_TRAY, 0, 0x0202)        # 左键
+            u.PostMessageW(t.hwnd, traymod.WM_COMMAND, traymod.CMD_QUIT, 0)
+            t0 = time.time()
+            while time.time() - t0 < 3 and len(got) < 2:
+                root.update()
+                root.after(50, lambda: None)
+                t.poll()          # 命令得经 poll 才会交给 on_command
+                time.sleep(0.05)
+            check("托盘消息能泵到窗口过程", traymod.CMD_OPEN in got, str(got))
+            check("托盘命令按队列保留(不被覆盖)", traymod.CMD_QUIT in got, str(got))
+            # 菜单能构建(3 项 + 1 分隔线); 真正弹出是模态的, 只能靠人工点
+            hmenu = t._build_menu()
+            n = traymod.user32.GetMenuItemCount(hmenu)
+            traymod.user32.DestroyMenu(hmenu)
+            check("托盘菜单项数正确", n == 4, str(n))
+        finally:
+            t.remove()
+
+        # 界面层: 关窗口 = 收进托盘, 托盘"打开界面"能恢复
+        from vt import gui
+        app = gui.App(root)
+        if app.tray is None:
+            print("skip  托盘: App 没建起托盘")
+            return
+        app.on_close()
+        root.update()
+        check("关窗口是收进托盘而不是退出", root.state() == "withdrawn", root.state())
+        app._tray_cmd(traymod.CMD_OPEN)
+        root.update()
+        check("托盘能拉回界面", root.state() == "normal", root.state())
+        app._tray_cmd(traymod.CMD_QUIT)
+        root.update()
+    finally:
+        try:
+            root.destroy()
+        except Exception:
+            pass
+
+
 def main():
     tests = [
+        # 托盘必须第一个跑: 同一个进程里 Tk root 一旦被 destroy, 新 root 就
+        # pump 不到自定义窗口消息了(托盘回调就收不到)
+        test_tray,
         test_firered_exe_explicit_path,
         test_transcribe_retry,
         test_transcribe_timeout_override,
