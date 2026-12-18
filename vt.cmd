@@ -13,8 +13,10 @@ if "%~1"=="" goto gui
 ".venv\Scripts\python.exe" -m vt %*
 goto end
 :gui
-REM "start" detaches it; >nul 2>&1 is required, otherwise pythonw keeps the
-REM caller's stdout handle open and the caller waits forever for EOF.
-start "" ".venv\Scripts\pythonw.exe" -m vt gui >nul 2>&1
+REM Do NOT use "start .venv\Scripts\pythonw.exe" here: that pythonw.exe is a
+REM console-subsystem redirector (uv), so "start" gives it a console and a
+REM black window stays on screen for as long as the GUI runs.
+REM vt.launcher spawns the GUI with CREATE_NO_WINDOW instead.
+".venv\Scripts\python.exe" -m vt.launcher
 exit /b
 :end

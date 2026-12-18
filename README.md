@@ -47,6 +47,11 @@ voice-trans/
 > `vt.cmd` 也能在 cmd 里跑（`vt.cmd doctor`），但它的输出按 cmd 的代码页（cp936）编码，
 > 被 PowerShell 管道接住时可能显示乱码——在 PowerShell 里直接用 `python -m vt ...` 就行。
 
+> 双击 `vt.cmd` 只弹界面，不留黑色控制台窗口。这是靠 `vt/launcher.py` 用
+> `CREATE_NO_WINDOW` 拉起 GUI 做到的——**不能**改回 `start .venv\Scripts\pythonw.exe`：
+> 那个 `pythonw.exe` 是 uv 的转发器，PE 子系统其实是「控制台」而不是 GUI，
+> `start` 它会分配一个可见控制台，黑窗口会一直挂到界面退出。
+
 窗口里能切 ASR/翻译后端、麦克风与输出设备（下拉选，带设备名，也能手填编号）、
 端点参数、TTS 音色，改完点「保存配置」，下次打开沿用上次。核心链路仍是 `poc.py`
 （界面只是拼命令 + 起子进程 + 收日志），所以 `poc.py` 依然可以单独跑，`run.ps1` 也照旧。

@@ -524,6 +524,104 @@ def test_gui_autosave():
             pass
 
 
+def test_no_console_window():
+    """双击 vt.cmd 不该留黑色控制台窗口。
+
+    坑: .venv\\Scripts\\pythonw.exe 是 uv 的转发器, PE 子系统其实是
+    WINDOWS_CUI(控制台), 不是 GUI。`start` 它就会分配一个可见控制台,
+    黑窗口一直挂到 GUI 退出。所以 vt.cmd 改走 vt.launcher, 用
+    CREATE_NO_WINDOW 拉起 GUI。
+    """
+    import ctypes
+    from ctypes import wintypes
+
+    u = ctypes.WinDLL("user32")
+    k = ctypes.WinDLL("kernel32", use_last_error=True)
+    EnumWindowsProc = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+    def console_windows():
+        out = []
+
+        def cb(hwnd, lparam):
+            if not u.IsWindowVisible(hwnd):
+                return True
+            cls = ctypes.create_unicode_buffer(256)
+            u.GetClassNameW(hwnd, cls, 256)
+            if cls.value == "ConsoleWindowClass":
+                pid = wintypes.DWORD()
+                u.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                out.append(pid.value)
+            return True
+
+        u.EnumWindows(EnumWindowsProc(cb), 0)
+        return set(out)
+
+    def exe_of(pid):
+        h = k.OpenProcess(0x1000, False, pid)
+        if not h:
+            return "?"
+        buf = ctypes.create_unicode_buffer(260)
+        n = wintypes.DWORD()
+        k.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(n))
+        k.CloseHandle(h)
+        return buf.value
+
+    # 1) venv 里的 pythonw.exe 其实是控制台子系统 -> 这正是黑窗口的来源,
+    #    所以 vt.cmd 不能用 `start` 拉它, 得走 vt.launcher
+    pyw = os.path.join(ROOT, ".venv", "Scripts", "pythonw.exe")
+    if os.path.isfile(pyw):
+        import struct
+        with open(pyw, "rb") as f:
+            data = f.read()
+        pe = struct.unpack("<I", data[0x3C:0x40])[0]
+        subsystem = struct.unpack("<H", data[pe + 0x5C:pe + 0x5E])[0]
+        check("venv 的 pythonw.exe 是控制台子系统(所以不能 start 它)",
+              subsystem == 3, f"subsystem={subsystem}(3=控制台)")
+
+    cmd_path = os.path.join(ROOT, "vt.cmd")
+    with open(cmd_path, "r", encoding="utf-8") as f:
+        cmd_text = f.read()
+    # 只看真正的命令行, 别把 REM 注释里提到的 start/pythonw 也算进去
+    cmd_lines = []
+    for line in cmd_text.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.upper().startswith("REM"):
+            continue
+        cmd_lines.append(stripped.lower())
+    active = "\n".join(cmd_lines)
+    check("vt.cmd 不用 start 拉 pythonw(会留黑窗口)",
+          not ("start" in active and "pythonw" in active),
+          "vt.cmd 里还有 start pythonw")
+    check("vt.cmd 的 GUI 分支走 vt.launcher",
+          "vt.launcher" in active,
+          active)
+
+    # 2) launcher 必须用 CREATE_NO_WINDOW
+    sys.path.insert(0, os.path.join(ROOT, "vt"))
+    from vt import launcher
+    check("launcher 用了 CREATE_NO_WINDOW",
+          launcher.CREATE_NO_WINDOW == 0x08000000,
+          hex(launcher.CREATE_NO_WINDOW))
+
+    # 3) 真跑一次: 拉起 GUI, 看有没有冒出控制台窗口
+    before = console_windows()
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "vt.launcher"], cwd=ROOT,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        stdin=subprocess.DEVNULL)
+    proc.wait(timeout=60)
+    time.sleep(4)
+    new = console_windows() - before
+    # 把新冒出来的 GUI 进程收掉(别留一堆)
+    for pid in list(new):
+        try:
+            os.kill(pid, 9)
+        except OSError:
+            pass
+    check("拉起 GUI 不会冒出控制台窗口", not new,
+          ", ".join(f"{exe_of(p)}(pid {p})" for p in new))
+
+
 def test_icon_asset():
     """托盘/窗口图标得在仓库里, 且是合法 ICO(多尺寸 + PNG 数据)"""
     import struct
@@ -636,6 +734,7 @@ def main():
         test_dev_label_parse,
         test_gui_smoke,
         test_gui_autosave,
+        test_no_console_window,
         test_icon_asset,
     ]
     for t in tests:

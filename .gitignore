@@ -21,3 +21,4 @@ poc.bak.py
 # vt 小工具的本地配置(按机器/设备而异)
 config.toml
 tools/vt_error.log
+tools/vt_gui.log
