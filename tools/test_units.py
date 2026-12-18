@@ -386,6 +386,74 @@ def test_make_asr_passes_rule1():
           str(captured))
 
 
+def test_config_roundtrip():
+    """配置存盘再读回来必须一模一样(TOML 没有 null, 空值统一用 "")"""
+    sys.path.insert(0, os.path.join(ROOT, "vt"))
+    from vt import config as vc
+    cfg, _ = vc.load_config(os.path.join(tempfile.gettempdir(), "no_such_config.toml"))
+    cfg["asr"]["backend"] = "firered"
+    cfg["mt"]["backend"] = "llama"
+    cfg["audio"]["mic"] = 60
+    cfg["audio"]["out_device"] = None
+    cfg["asr"]["max_utt_secs"] = 8.0
+    path = os.path.join(tempfile.mkdtemp(), "cfg.toml")
+    vc.save_config(cfg, path)
+    back, note = vc.load_config(path)
+    check("配置存读往返一致", back == cfg, note or "")
+    check("配置空值存成空串再还原成 None",
+          back["audio"]["out_device"] is None, repr(back["audio"]["out_device"]))
+
+
+def test_args_to_cli():
+    """拼出来的命令行要跟着后端走(opus 不该带 llama 参数, firered 才带 firered 参数)"""
+    sys.path.insert(0, os.path.join(ROOT, "vt"))
+    from vt import config as vc
+    cfg, _ = vc.load_config(os.path.join(tempfile.gettempdir(), "no_such_config.toml"))
+    cfg["mt"]["backend"] = "opus"
+    cfg["asr"]["backend"] = "sherpa"
+    argv = vc.args_to_cli(vc.build_args(cfg))
+    check("MT=opus 时不传 llama 参数",
+          "--llama-url" not in argv and "--mt-backend" in argv, str(argv))
+    cfg["mt"]["backend"] = "llama"
+    cfg["asr"]["backend"] = "firered"
+    argv = vc.args_to_cli(vc.build_args(cfg))
+    check("MT=llama 时传 llama 参数", "--llama-url" in argv, str(argv))
+    check("ASR=firered 时传 firered 参数",
+          "--asr-backend" in argv and "firered" in argv and "--firered-mode" in argv,
+          str(argv))
+    check("ASR=firered 时也传 endpoint 参数", "--endpoint-silence" in argv, str(argv))
+
+
+def test_gui_smoke():
+    """GUI 能不能建起来、变量和配置能不能对上(没有显示环境就跳过)"""
+    try:
+        import tkinter as tk
+    except ImportError:
+        print("skip  GUI 自检: 没装 tkinter")
+        return
+    try:
+        root = tk.Tk()
+    except Exception as e:
+        print(f"skip  GUI 自检: 建不了窗口({e})")
+        return
+    try:
+        sys.path.insert(0, os.path.join(ROOT, "vt"))
+        from vt import gui
+        app = gui.App(root)
+        app.vars["asr.backend"].set("sherpa")
+        app.vars["audio.mic"].set("12")
+        cfg = app.collect()
+        check("GUI 变量能收回配置",
+              cfg["asr"]["backend"] == "sherpa" and cfg["audio"]["mic"] == 12,
+              str((cfg["asr"]["backend"], cfg["audio"]["mic"])))
+        check("GUI 起来后有日志输出", len(app.log_lines) > 0)
+    finally:
+        try:
+            root.destroy()
+        except Exception:
+            pass
+
+
 def main():
     tests = [
         test_firered_exe_explicit_path,
@@ -404,6 +472,9 @@ def main():
         test_open_log_appends_and_survives_locked_file,
         test_sherpa_endpoint_rules,
         test_make_asr_passes_rule1,
+        test_config_roundtrip,
+        test_args_to_cli,
+        test_gui_smoke,
     ]
     for t in tests:
         try:

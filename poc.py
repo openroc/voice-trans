@@ -1258,6 +1258,31 @@ def run_file(args):
             asr.close()
 
 
+def _start_stop_file_watcher(stop_flag):
+    """外部停止信号: 设环境变量 VT_STOP_FILE 指向一个文件, 文件一出现就停。
+
+    给 GUI 用: 让 run_live 走正常的 finally 清理(收掉 crispasr/释放声卡)。
+    比直接杀进程可靠 —— Windows 上 CTRL_BREAK 会被 OS 直接终止(0xC000013A),
+    进程里的清理代码根本不执行, 只能靠"父进程死了子进程跟着被清"这种偶然机制。
+    不设这个环境变量时完全不启用。
+    """
+    path = os.environ.get("VT_STOP_FILE")
+    if not path:
+        return
+
+    def _watch():
+        while not stop_flag.is_set():
+            try:
+                if os.path.exists(path):
+                    stop_flag.set()
+                    return
+            except OSError:
+                pass
+            time.sleep(0.2)
+
+    threading.Thread(target=_watch, daemon=True).start()
+
+
 def run_live(args):
     asr = None
     rec = None
@@ -1281,6 +1306,7 @@ def run_live(args):
         rec = LatencyRecorder(getattr(args, "latency_csv", None))
         global LIVE_STOP
         LIVE_STOP = stop_flag
+        _start_stop_file_watcher(stop_flag)
 
         def on_audio(indata, frames, time_info, status):
             audio_q.put(indata[:, 0].copy())

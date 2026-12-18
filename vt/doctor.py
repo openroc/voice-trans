@@ -1,0 +1,188 @@
+"""预检(doctor): 在启动前把"会失败的地方"先查出来, 并给出可操作的提示。
+
+检查项:
+  1. 关键依赖能不能 import
+  2. 模型/运行时文件在不在(ASR / TTS / VAD / crispasr)
+  3. 音频设备编号还有效吗
+  4. llama-server 通不通(仅 MT=llama)
+  5. 有没有残留的 crispasr 进程(每个约 1.4GB 显存)
+  6. 相关端口有没有被占
+"""
+import importlib
+import os
+import subprocess
+import sys
+
+from . import config as cfgmod
+from . import llamactl
+
+OK, WARN, ERROR = "ok", "warn", "error"
+
+LEVEL_LABEL = {OK: "OK  ", WARN: "WARN", ERROR: "ERR "}
+
+
+class Check:
+    def __init__(self, level, name, detail="", hint=""):
+        self.level = level
+        self.name = name
+        self.detail = detail
+        self.hint = hint
+
+    def __repr__(self):
+        return f"<Check {self.level} {self.name}: {self.detail}>"
+
+
+# --------------------------------------------------------------------- 各检查
+def check_imports(cfg):
+    need = ["numpy", "sounddevice"]
+    if cfg["asr"]["backend"] == "sherpa":
+        need.append("sherpa_onnx")
+    if cfg["mt"]["backend"] == "opus":
+        need.append("torch")
+        need.append("transformers")
+    bad = []
+    for m in need:
+        try:
+            importlib.import_module(m)
+        except Exception as e:
+            bad.append(f"{m}({e})")
+    if bad:
+        return Check(ERROR, "依赖", "缺: " + ", ".join(bad),
+                    "跑: uv pip install -r requirements.txt")
+    return Check(OK, "依赖", ", ".join(need) + " 都在")
+
+
+def check_asr_files(cfg):
+    a = cfg["asr"]
+    if a["backend"] == "sherpa":
+        import poc
+        need = [os.path.join(poc.ASR_DIR, n)
+                for n in ("tokens.txt", "encoder.int8.onnx", "decoder.int8.onnx")]
+        missing = [p for p in need if not os.path.isfile(p)]
+        if missing:
+            return Check(ERROR, "sherpa 模型", "缺: " + ", ".join(missing),
+                        "放到 models/asr/ 下")
+        return Check(OK, "sherpa 模型", "tokens/encoder/decoder 都在")
+
+    # firered
+    import poc
+    model = cfgmod.resolve_path(a["firered"]["model"])
+    if not os.path.isfile(model):
+        return Check(ERROR, "FireRed 模型", f"缺: {model}",
+                    "在界面里改成实际的 GGUF 路径")
+    try:
+        exe = poc._find_firered_exe(cfgmod.resolve_path(a["firered"]["exe"]) or None)
+    except FileNotFoundError as e:
+        return Check(ERROR, "crispasr", str(e),
+                    "编译 CUDA 版(README「ASR 后端」有步骤)或在界面指定 --firered-exe")
+    detail = f"{os.path.basename(model)} / {os.path.basename(exe)}"
+    if a["firered"]["mode"] == "server" and not a["firered"]["url"]:
+        vad = os.path.join(poc.MODELS, "vad", "silero_vad.onnx")
+        if not os.path.isfile(vad):
+            return Check(ERROR, "Silero VAD", f"缺: {vad}",
+                        "下载: https://hf-mirror.com/csukuangfj/vad/resolve/main/silero_vad.onnx")
+        return Check(OK, "FireRed 模型", detail + " + VAD 在")
+    return Check(OK, "FireRed 模型", detail)
+
+
+def check_tts(cfg):
+    import poc
+    d = cfgmod.resolve_path(cfg["tts"]["model_dir"])
+    if not os.path.isdir(d):
+        return Check(ERROR, "TTS 模型", f"目录不存在: {d}",
+                    "在界面里改成实际音色目录")
+    try:
+        onnx = poc._find_tts_onnx(d)
+    except Exception as e:
+        return Check(ERROR, "TTS 模型", str(e), "确认目录里有 .onnx 音色文件")
+    return Check(OK, "TTS 模型", os.path.basename(onnx))
+
+
+def check_devices(cfg):
+    try:
+        import sounddevice as sd
+        devs = sd.query_devices()
+    except Exception as e:
+        return Check(ERROR, "音频设备", f"枚举失败: {e}", "确认声卡驱动/portaudio")
+    out = []
+    au = cfg["audio"]
+    for label, idx in (("输入", au["mic"]), ("输出", au["out_device"])):
+        if idx is None:
+            out.append(f"{label}=默认")
+            continue
+        if 0 <= int(idx) < len(devs):
+            out.append(f"{label}={idx}({devs[int(idx)]['name']})")
+        else:
+            return Check(ERROR, "音频设备",
+                         f"{label}设备编号 {idx} 无效(共 {len(devs)} 个)",
+                         "点 Refresh devices 重新选")
+    return Check(OK, "音频设备", ", ".join(out))
+
+
+def check_llama(cfg):
+    m = cfg["mt"]
+    if m["backend"] != "llama":
+        return Check(OK, "llama-server", "不需要(MT=opus)")
+    url = m["llama_url"]
+    ok, detail = llamactl.health(url)
+    if ok:
+        return Check(OK, "llama-server", f"{url} {detail}")
+    return Check(ERROR, "llama-server", f"{url} {detail}",
+                "先起 llama-server, 或点「Doctor -> 启动 llama-server」")
+
+
+def check_crispasr(cfg):
+    try:
+        out = subprocess.run(
+            ["powershell", "-NoProfile", "-Command",
+             "(Get-Process crispasr -ErrorAction SilentlyContinue).Id"],
+            capture_output=True, text=True, timeout=15).stdout
+    except Exception as e:
+        return Check(WARN, "crispasr 残留", f"查不了: {e}", "")
+    pids = [x.strip() for x in out.split() if x.strip()]
+    if not pids:
+        return Check(OK, "crispasr 残留", "无")
+    return Check(WARN, "crispasr 残留",
+                 f"{len(pids)} 个: {', '.join(pids)}",
+                 "每个约 1.4GB 显存, 容易 CUDA OOM; 清理: .\\tools\\kill_crispasr.ps1")
+
+
+def check_ports(cfg):
+    busy = []
+    if cfg["mt"]["backend"] == "llama":
+        ls = cfg["llama_server"]
+        if llamactl.port_busy(ls["host"], ls["port"]):
+            busy.append(f"{ls['host']}:{ls['port']}(llama)")
+    if busy:
+        return Check(OK, "端口", "被占用: " + ", ".join(busy) + "(可能是服务在跑)")
+    return Check(OK, "端口", "无冲突")
+
+
+# --------------------------------------------------------------------- 组装
+def run_checks(cfg):
+    checks = [check_imports(cfg), check_asr_files(cfg), check_tts(cfg),
+              check_devices(cfg), check_llama(cfg), check_crispasr(cfg),
+              check_ports(cfg)]
+    return checks
+
+
+def format_checks(checks):
+    lines = []
+    for c in checks:
+        lines.append(f"[{LEVEL_LABEL[c.level]}] {c.name}: {c.detail}")
+        if c.hint and c.level != OK:
+            lines.append(f"        -> {c.hint}")
+    return "\n".join(lines)
+
+
+def worst_level(checks):
+    if any(c.level == ERROR for c in checks):
+        return ERROR
+    if any(c.level == WARN for c in checks):
+        return WARN
+    return OK
+
+
+def blocking(checks):
+    """会阻止启动的错误(llama 不通也算, 因为 MT=llama 时必然失败)."""
+    return [c for c in checks if c.level == ERROR]

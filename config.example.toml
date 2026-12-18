@@ -1,0 +1,49 @@
+# vt 小工具配置示例
+#
+# 复制成 config.toml 后按需修改:
+#   Copy-Item config.example.toml config.toml
+#
+# 优先级: 界面上的值 > 本文件 > 程序内置默认值
+# 相对路径按仓库根目录解析
+
+[asr]
+backend = "firered"          # sherpa | firered
+endpoint_silence = 1.2       # 判句停顿秒数(两个后端都生效)
+endpoint_rule1 = 2.4          # 仅 sherpa: 端点规则 rule1 的保护性地板
+max_utt_secs = 8.0           # firered server: 连续说话超过该秒数强制切句; 留空=不切
+vad_threshold = 0.5           # firered server: Silero VAD 阈值
+mic_gate_rms = 0.0           # 输入能量门; 底噪大可试 0.005~0.015
+threads = 8
+
+[asr.firered]
+model = "H:\\Models\\models\\firered-asr2-aed-q8_0.gguf"
+exe = ""                     # 留空 = 自动找(优先 tools/crispasr-src 编译的 CUDA 版)
+mode = "server"              # server | stream
+url = ""                     # 留空 = 自己拉起 crispasr; 填了则复用该地址
+
+[mt]
+backend = "llama"            # opus | llama
+llama_url = "http://127.0.0.1:8090"
+llama_timeout = 30.0
+mode = "completion"          # completion | chat
+max_tokens = 256
+thinking = false             # 打开会慢 10 倍并拖慢同卡 ASR
+
+[tts]
+model_dir = "models\\tts\\vits-piper-en_US-ryan-medium"
+
+[audio]
+mic = 60                     # 输入设备编号; 留空 = 系统默认
+out_device = 56              # 输出设备编号(虚拟麦克风用 CABLE Input)
+barge_in = false             # 允许抢话打断(必须戴耳机)
+barge_rms = 0.012
+
+[llama_server]               # Doctor 拉起 llama-server 时用
+exe = "H:\\Models\\llama\\llama-b12541-bin-win-cuda-12.4-x64\\llama-server.exe"
+model = "H:\\Models\\models\\MiniCPM5-2B\\MiniCPM5-2B-Q4_K_M.gguf"
+args = ["-ngl", "99", "-c", "4096", "-np", "4", "-t", "20"]
+host = "127.0.0.1"
+port = 8090
+
+[run]
+latency_csv = ""             # 填了就把每句分段延时写成 CSV

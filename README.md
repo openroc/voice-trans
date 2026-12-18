@@ -17,7 +17,10 @@
 
 ```text
 voice-trans/
-  poc.py
+  poc.py                 # 主链路(也可以直接命令行跑)
+  vt/                    # 小工具: 图形界面 / 预检 / 配置
+  vt.cmd                 # 双击打开图形界面
+  config.example.toml    # 配置示例(复制成 config.toml 再改)
   models/
     asr/                 # encoder.int8.onnx, decoder.int8.onnx, tokens.txt
     mt/                  # opus-mt-zh-en
@@ -25,6 +28,31 @@ voice-trans/
     tts/vits-piper-en_US-lessac-medium/
   .venv/
 ```
+
+## 小工具 vt（图形界面）
+
+不想记一串命令行参数的话，用 `vt`：一个窗口管住「选参数 → 启停 → 看日志」。
+
+```powershell
+# 双击 vt.cmd, 或
+.venv\Scripts\python.exe -m vt gui
+
+# 命令行形态
+.venv\Scripts\python.exe -m vt doctor          # 预检: 模型/设备/llama/残留进程
+.venv\Scripts\python.exe -m vt run             # 按配置跑实时链路
+.venv\Scripts\python.exe -m vt file x.wav      # 按配置跑文件模式
+.venv\Scripts\python.exe -m vt devices         # 列出音频设备
+```
+
+窗口里能切 ASR/翻译后端、麦克风与输出设备、端点参数、TTS 音色，改完点「保存配置」，
+下次打开沿用上次。核心链路仍是 `poc.py`（界面只是拼命令 + 起子进程 + 收日志），
+所以 `poc.py` 依然可以单独跑，`run.ps1` 也照旧。
+
+- **配置**：`config.toml`（本机文件，不入库；示例见 `config.example.toml`）。优先级：界面上的值 > `config.toml` > 程序默认值。
+- **Doctor**：检查依赖、模型文件、设备编号、llama-server、残留 crispasr、端口占用；
+  「启动 llama-server」按钮会用 WMI 拉起服务（避开 job object 连带清理，见下文「GPU 翻译方案」）。
+- **停止**：界面点停止会写一个停止信号文件，`poc.py` 看到后走正常的清理路径（收掉 crispasr、释放声卡），
+  实测 0.6s 内干净退出；只有在它不响应时才会退回强杀。
 
 ## 快速验证
 
@@ -55,6 +83,9 @@ Invoke-WebRequest -Uri https://hf-mirror.com/csukuangfj/vad/resolve/main/silero_
 
 # 4) 离线单元测试(不需要 GPU/麦克风/llama-server)
 .venv\Scripts\python.exe tools\test_units.py
+
+# 5) 不想记参数就用图形界面(见上面「小工具 vt」)
+.venv\Scripts\python.exe -m vt doctor
 ```
 
 `tools\test_units.py` 覆盖切句边界、转写重试、CSV 延时字段、TTS 告警等逻辑，改完代码先跑它。

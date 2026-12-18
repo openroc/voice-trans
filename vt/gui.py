@@ -1,0 +1,543 @@
+"""vt 的图形界面: 一个窗口管住"选参数 -> 启停 -> 看日志"。
+
+实现要点:
+- 核心链路不动: 界面只是拼出 poc.py 的命令行, 用子进程跑(音频/声卡/模型都在那边,
+  崩了也不拖死窗口), 日志实时读回来显示。
+- 停止用 CTRL_BREAK: poc.py 已有 KeyboardInterrupt 清理路径(会收掉 crispasr),
+  所以先温和停, 几秒不退再 terminate/kill 兜底。
+- 配置(设备/后端/参数)落盘到 config.toml, 下次打开沿用上次。
+"""
+import os
+import queue
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
+
+from . import config as cfgmod
+from . import doctor as doc
+
+ROOT = cfgmod.ROOT
+
+LEVEL_COLOR = {doc.OK: "#1a7f37", doc.WARN: "#9a6700", doc.ERROR: "#cf222e"}
+
+
+class App:
+    def __init__(self, root):
+        self.root = root
+        root.title("vt — 中文语音→英文语音")
+        root.geometry("1000x660")
+        root.minsize(900, 560)
+
+        self.cfg, self.cfg_note = cfgmod.load_config()
+        self.vars = {}
+        self.proc = None
+        self.stop_file = None
+        self.log_q = queue.Queue()
+        self.log_lines = []
+
+        self._build()
+        self._load_into_form()
+        self._set_status("空闲", "gray")
+        self._log(f"配置: {cfgmod.CONFIG_PATH}"
+                  + (f"  ({self.cfg_note})" if self.cfg_note else ""))
+        self._log(f"Python: {sys.executable}")
+        root.protocol("WM_DELETE_WINDOW", self.on_close)
+
+    # ------------------------------------------------------------------ 界面
+    def _build(self):
+        outer = ttk.Frame(self.root, padding=8)
+        outer.pack(fill="both", expand=True)
+
+        ttk.Style(self.root).configure("hint.TLabel", foreground="#57606a")
+
+        bar = ttk.Frame(outer)
+        bar.pack(fill="x")
+        self.status_lamp = ttk.Label(bar, text="●", font=("Segoe UI", 14))
+        self.status_lamp.pack(side="left")
+        self.status_text = ttk.Label(bar, text="空闲")
+        self.status_text.pack(side="left", padx=(4, 12))
+        ttk.Button(bar, text="▶ 开始", command=self.start).pack(side="left", padx=2)
+        ttk.Button(bar, text="■ 停止", command=self.stop).pack(side="left", padx=2)
+        ttk.Separator(bar, orient="vertical").pack(side="left", fill="y", padx=10)
+        ttk.Button(bar, text="Doctor", command=self.do_doctor).pack(side="left", padx=2)
+        ttk.Button(bar, text="启动 llama-server", command=self.start_llama).pack(side="left", padx=2)
+        ttk.Separator(bar, orient="vertical").pack(side="left", fill="y", padx=10)
+        ttk.Button(bar, text="保存配置", command=self.save_config).pack(side="left", padx=2)
+        ttk.Button(bar, text="重新加载", command=self.reload_config).pack(side="left", padx=2)
+
+        body = ttk.PanedWindow(outer, orient="horizontal")
+        body.pack(fill="both", expand=True, pady=(8, 0))
+
+        left = ttk.Frame(body, padding=(0, 0, 8, 0))
+        right = ttk.Frame(body)
+        body.add(left, weight=3)
+        body.add(right, weight=4)
+
+        nb = ttk.Notebook(left)
+        nb.pack(fill="both", expand=True)
+        self.tab_asr = ttk.Frame(nb, padding=8)
+        self.tab_mt = ttk.Frame(nb, padding=8)
+        self.tab_audio = ttk.Frame(nb, padding=8)
+        nb.add(self.tab_asr, text="ASR")
+        nb.add(self.tab_mt, text="翻译")
+        nb.add(self.tab_audio, text="音频 / TTS")
+        self._build_asr_tab()
+        self._build_mt_tab()
+        self._build_audio_tab()
+
+        ttk.Label(right, text="日志").pack(anchor="w")
+        logf = ttk.Frame(right)
+        logf.pack(fill="both", expand=True)
+        self.log = tk.Text(logf, wrap="none", height=20, font=("Consolas", 9))
+        sb = ttk.Scrollbar(logf, orient="vertical", command=self.log.yview)
+        self.log.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        self.log.pack(side="left", fill="both", expand=True)
+        self.log.tag_config("err", foreground="#cf222e")
+        self.log.tag_config("warn", foreground="#9a6700")
+        self.log.tag_config("dim", foreground="#57606a")
+        ttk.Button(right, text="清空日志", command=self.clear_log).pack(anchor="e", pady=(4, 0))
+
+    def _var(self, key, default):
+        v = tk.StringVar(value=str(default))
+        self.vars[key] = v
+        return v
+
+    def _bvar(self, key, default):
+        v = tk.BooleanVar(value=bool(default))
+        self.vars[key] = v
+        return v
+
+    def _row(self, parent, r, label, var, width=28):
+        ttk.Label(parent, text=label).grid(row=r, column=0, sticky="w", pady=3)
+        ttk.Entry(parent, textvariable=var, width=width).grid(row=r, column=1, sticky="ew", pady=3)
+        return r + 1
+
+    def _build_asr_tab(self):
+        p = self.tab_asr
+        p.columnconfigure(1, weight=1)
+        a = self.cfg["asr"]
+        r = 0
+        self.vars["asr.backend"] = tk.StringVar(value=a["backend"])
+        ttk.Label(p, text="后端").grid(row=r, column=0, sticky="w", pady=3)
+        cb = ttk.Combobox(p, textvariable=self.vars["asr.backend"],
+                          values=["sherpa", "firered"], state="readonly", width=25)
+        cb.grid(row=r, column=1, sticky="ew", pady=3)
+        r += 1
+        r = self._row(p, r, "端点停顿 (秒)", self._var("asr.endpoint_silence", a["endpoint_silence"]))
+        r = self._row(p, r, "sherpa rule1 下限", self._var("asr.endpoint_rule1", a["endpoint_rule1"]))
+        r = self._row(p, r, "强制切句秒数(空=不切)", self._var("asr.max_utt_secs",
+                                                        a["max_utt_secs"] if a["max_utt_secs"] is not None else ""))
+        r = self._row(p, r, "VAD 阈值", self._var("asr.vad_threshold", a["vad_threshold"]))
+        r = self._row(p, r, "输入门 RMS(空=关)", self._var("asr.mic_gate_rms", a["mic_gate_rms"]))
+        r = self._row(p, r, "线程数", self._var("asr.threads", a["threads"]))
+        ttk.Label(p, text="— FireRed —").grid(row=r, column=0, sticky="w", pady=(8, 2))
+        r += 1
+        r = self._row(p, r, "GGUF 模型", self._var("asr.firered.model", a["firered"]["model"]), width=44)
+        ttk.Button(p, text="…", width=3,
+                   command=lambda: self._pick_file("asr.firered.model")).grid(row=r - 1, column=2)
+        r = self._row(p, r, "crispasr.exe(空=自动)", self._var("asr.firered.exe", a["firered"]["exe"]), width=44)
+        ttk.Button(p, text="…", width=3,
+                   command=lambda: self._pick_file("asr.firered.exe")).grid(row=r - 1, column=2)
+        r = self._row(p, r, "推理方式", self._var("asr.firered.mode", a["firered"]["mode"]))
+        r = self._row(p, r, "复用 server URL(空=自起)", self._var("asr.firered.url", a["firered"]["url"]))
+        ttk.Label(p, text="rule1 只在 sherpa 下生效; 端点停顿对两个后端都生效", style="hint.TLabel").grid(
+            row=r, column=0, columnspan=2, sticky="w")
+
+    def _build_mt_tab(self):
+        p = self.tab_mt
+        p.columnconfigure(1, weight=1)
+        m = self.cfg["mt"]
+        r = 0
+        self.vars["mt.backend"] = tk.StringVar(value=m["backend"])
+        ttk.Label(p, text="后端").grid(row=r, column=0, sticky="w", pady=3)
+        ttk.Combobox(p, textvariable=self.vars["mt.backend"],
+                     values=["opus", "llama"], state="readonly", width=25).grid(
+            row=r, column=1, sticky="ew", pady=3)
+        r += 1
+        r = self._row(p, r, "llama URL", self._var("mt.llama_url", m["llama_url"]))
+        r = self._row(p, r, "接口", self._var("mt.mode", m["mode"]))
+        r = self._row(p, r, "超时(秒)", self._var("mt.llama_timeout", m["llama_timeout"]))
+        r = self._row(p, r, "最大 token", self._var("mt.max_tokens", m["max_tokens"]))
+        self.vars["mt.thinking"] = self._bvar("mt.thinking", m["thinking"])
+        ttk.Checkbutton(p, text="保留思考模式(慢 10 倍, 别开)",
+                        variable=self.vars["mt.thinking"]).grid(row=r, column=0, sticky="w", pady=3)
+        ttk.Label(p, text="— llama-server(Doctor 拉起用) —").grid(
+            row=r + 1, column=0, sticky="w", pady=(8, 2))
+        ls = self.cfg["llama_server"]
+        r = self._row(p, r + 2, "exe", self._var("llama_server.exe", ls["exe"]), width=44)
+        ttk.Button(p, text="…", width=3,
+                   command=lambda: self._pick_file("llama_server.exe")).grid(row=r - 1, column=2)
+        r = self._row(p, r, "模型", self._var("llama_server.model", ls["model"]), width=44)
+        ttk.Button(p, text="…", width=3,
+                   command=lambda: self._pick_file("llama_server.model")).grid(row=r - 1, column=2)
+        r = self._row(p, r, "端口", self._var("llama_server.port", ls["port"]))
+
+    def _build_audio_tab(self):
+        p = self.tab_audio
+        p.columnconfigure(1, weight=1)
+        au = self.cfg["audio"]
+        t = self.cfg["tts"]
+        r = 0
+        r = self._row(p, r, "输入设备编号", self._var("audio.mic", au["mic"] if au["mic"] is not None else ""))
+        r = self._row(p, r, "输出设备编号", self._var("audio.out_device",
+                                                  au["out_device"] if au["out_device"] is not None else ""))
+        ttk.Button(p, text="刷新设备", command=self.refresh_devices).grid(row=r, column=0, sticky="w", pady=3)
+        r += 1
+        self.dev_list = tk.Text(p, height=7, font=("Consolas", 8), state="disabled")
+        self.dev_list.grid(row=r, column=0, columnspan=2, sticky="ew", pady=(2, 8))
+        r += 1
+        r = self._row(p, r, "TTS 音色目录", self._var("tts.model_dir", t["model_dir"]), width=44)
+        ttk.Button(p, text="…", width=3,
+                   command=lambda: self._pick_dir("tts.model_dir")).grid(row=r - 1, column=2)
+        self.vars["audio.barge_in"] = self._bvar("audio.barge_in", au["barge_in"])
+        ttk.Checkbutton(p, text="允许抢话打断(必须戴耳机)",
+                        variable=self.vars["audio.barge_in"]).grid(row=r, column=0, sticky="w", pady=3)
+        r += 1
+        r = self._row(p, r, "抢话能量阈值", self._var("audio.barge_rms", au["barge_rms"]))
+        r = self._row(p, r, "延时 CSV(空=不写)", self._var("run.latency_csv", self.cfg["run"]["latency_csv"]))
+        ttk.Button(p, text="…", width=3,
+                   command=lambda: self._pick_file("run.latency_csv", save=True)).grid(row=r - 1, column=2)
+        ttk.Label(p, text="设备编号留空 = 系统默认; 虚拟麦克风用 CABLE Input 的编号",
+                  style="hint.TLabel").grid(
+            row=r, column=0, columnspan=2, sticky="w")
+
+    # ------------------------------------------------------------------ 读配置
+    def _get(self, key):
+        v = self.vars.get(key)
+        return v.get() if v is not None else None
+
+    def _get_bool(self, key):
+        v = self.vars.get(key)
+        return bool(v.get()) if v is not None else False
+
+    def _get_num(self, key, default=None):
+        s = (self._get(key) or "").strip()
+        if not s:
+            return default
+        try:
+            return float(s)
+        except ValueError:
+            return default
+
+    def _get_int(self, key, default=None):
+        s = (self._get(key) or "").strip()
+        if not s:
+            return default
+        try:
+            return int(s)
+        except ValueError:
+            return default
+
+    def collect(self):
+        """界面上的值 -> 配置 dict."""
+        cfg = cfgmod._deep_copy(self.cfg)
+        cfg["asr"]["backend"] = self._get("asr.backend") or "sherpa"
+        cfg["asr"]["endpoint_silence"] = self._get_num("asr.endpoint_silence", 1.0)
+        cfg["asr"]["endpoint_rule1"] = self._get_num("asr.endpoint_rule1", 2.4)
+        cfg["asr"]["max_utt_secs"] = self._get_num("asr.max_utt_secs", None)
+        cfg["asr"]["vad_threshold"] = self._get_num("asr.vad_threshold", 0.5)
+        cfg["asr"]["mic_gate_rms"] = self._get_num("asr.mic_gate_rms", 0.0)
+        cfg["asr"]["threads"] = self._get_int("asr.threads", 8)
+        cfg["asr"]["firered"]["model"] = (self._get("asr.firered.model") or "").strip()
+        cfg["asr"]["firered"]["exe"] = (self._get("asr.firered.exe") or "").strip()
+        cfg["asr"]["firered"]["mode"] = (self._get("asr.firered.mode") or "server").strip()
+        cfg["asr"]["firered"]["url"] = (self._get("asr.firered.url") or "").strip()
+        cfg["mt"]["backend"] = self._get("mt.backend") or "opus"
+        cfg["mt"]["llama_url"] = (self._get("mt.llama_url") or "").strip()
+        cfg["mt"]["mode"] = (self._get("mt.mode") or "completion").strip()
+        cfg["mt"]["llama_timeout"] = self._get_num("mt.llama_timeout", 30.0)
+        cfg["mt"]["max_tokens"] = self._get_int("mt.max_tokens", 256)
+        cfg["mt"]["thinking"] = self._get_bool("mt.thinking")
+        cfg["llama_server"]["exe"] = (self._get("llama_server.exe") or "").strip()
+        cfg["llama_server"]["model"] = (self._get("llama_server.model") or "").strip()
+        cfg["llama_server"]["port"] = self._get_int("llama_server.port", 8090)
+        cfg["audio"]["mic"] = self._get_int("audio.mic", None)
+        cfg["audio"]["out_device"] = self._get_int("audio.out_device", None)
+        cfg["audio"]["barge_in"] = self._get_bool("audio.barge_in")
+        cfg["audio"]["barge_rms"] = self._get_num("audio.barge_rms", 0.012)
+        cfg["tts"]["model_dir"] = (self._get("tts.model_dir") or "").strip()
+        cfg["run"]["latency_csv"] = (self._get("run.latency_csv") or "").strip()
+        return cfg
+
+    def _load_into_form(self):
+        """配置 dict -> 界面."""
+        c = self.cfg
+
+        def setv(key, value):
+            v = self.vars.get(key)
+            if v is not None:
+                v.set("" if value is None else str(value))
+
+        setv("asr.backend", c["asr"]["backend"])
+        setv("asr.endpoint_silence", c["asr"]["endpoint_silence"])
+        setv("asr.endpoint_rule1", c["asr"]["endpoint_rule1"])
+        setv("asr.max_utt_secs", c["asr"]["max_utt_secs"])
+        setv("asr.vad_threshold", c["asr"]["vad_threshold"])
+        setv("asr.mic_gate_rms", c["asr"]["mic_gate_rms"])
+        setv("asr.threads", c["asr"]["threads"])
+        setv("asr.firered.model", c["asr"]["firered"]["model"])
+        setv("asr.firered.exe", c["asr"]["firered"]["exe"])
+        setv("asr.firered.mode", c["asr"]["firered"]["mode"])
+        setv("asr.firered.url", c["asr"]["firered"]["url"])
+        setv("mt.backend", c["mt"]["backend"])
+        setv("mt.llama_url", c["mt"]["llama_url"])
+        setv("mt.mode", c["mt"]["mode"])
+        setv("mt.llama_timeout", c["mt"]["llama_timeout"])
+        setv("mt.max_tokens", c["mt"]["max_tokens"])
+        setv("mt.thinking", c["mt"]["thinking"])
+        setv("llama_server.exe", c["llama_server"]["exe"])
+        setv("llama_server.model", c["llama_server"]["model"])
+        setv("llama_server.port", c["llama_server"]["port"])
+        setv("audio.mic", c["audio"]["mic"])
+        setv("audio.out_device", c["audio"]["out_device"])
+        setv("audio.barge_in", c["audio"]["barge_in"])
+        setv("audio.barge_rms", c["audio"]["barge_rms"])
+        setv("tts.model_dir", c["tts"]["model_dir"])
+        setv("run.latency_csv", c["run"]["latency_csv"])
+
+    # ------------------------------------------------------------------ 动作
+    def _pick_file(self, key, save=False):
+        cur = self._get(key) or ""
+        dlg = filedialog.asksaveasfilename if save else filedialog.askopenfilename
+        p = dlg(initialdir=os.path.dirname(cur) or ROOT, initialfile=os.path.basename(cur))
+        if p:
+            self.vars[key].set(p)
+
+    def _pick_dir(self, key):
+        cur = self._get(key) or ""
+        p = filedialog.askdirectory(initialdir=cur if os.path.isdir(cur) else ROOT)
+        if p:
+            self.vars[key].set(p)
+
+    def refresh_devices(self):
+        try:
+            import sounddevice as sd
+            devs = sd.query_devices()
+        except Exception as e:
+            messagebox.showerror("设备", f"枚举失败: {e}")
+            return
+        lines = []
+        for i, d in enumerate(devs):
+            lines.append(f"{i:3d}  in={d['max_input_channels']} out={d['max_output_channels']}  {d['name']}")
+        self.dev_list.configure(state="normal")
+        self.dev_list.delete("1.0", "end")
+        self.dev_list.insert("1.0", "\n".join(lines))
+        self.dev_list.configure(state="disabled")
+        self._log(f"设备: {len(devs)} 个")
+
+    def do_doctor(self):
+        cfg = self.collect()
+        self._log("—— Doctor ——")
+        try:
+            checks = doc.run_checks(cfg)
+        except Exception as e:
+            self._log(f"预检异常: {e}", "err")
+            return
+        for c in checks:
+            self._log(f"[{doc.LEVEL_LABEL[c.level]}] {c.name}: {c.detail}",
+                      None if c.level == doc.OK else c.level)
+            if c.hint and c.level != doc.OK:
+                self._log(f"        -> {c.hint}", "warn")
+
+    def start_llama(self):
+        cfg = self.collect()
+        self._log("正在拉起 llama-server …")
+        ok, detail = __import__("vt.llamactl", fromlist=["llamactl"]).start_llama(cfg)
+        self._log(("OK   " if ok else "ERR  ") + detail, None if ok else "err")
+
+    def save_config(self):
+        self.cfg = self.collect()
+        try:
+            path = cfgmod.save_config(self.cfg)
+        except OSError as e:
+            messagebox.showerror("保存配置", str(e))
+            return
+        self._log(f"配置已保存: {path}")
+
+    def reload_config(self):
+        cfg, note = cfgmod.load_config()
+        self.cfg = cfg
+        self._load_into_form()
+        self._log("配置已重新加载" + (f" ({note})" if note else ""))
+
+    # ------------------------------------------------------------------ 运行
+    def start(self):
+        if self.proc and self.proc.poll() is None:
+            messagebox.showinfo("运行中", "已经在跑了")
+            return
+        cfg = self.collect()
+        try:
+            checks = doc.run_checks(cfg)
+        except Exception as e:
+            self._log(f"预检异常: {e}", "err")
+            return
+        bad = doc.blocking(checks)
+        if bad:
+            self._log("启动前检查没通过:", "err")
+            for c in bad:
+                self._log(f"  [{c.name}] {c.detail}", "err")
+                if c.hint:
+                    self._log(f"      -> {c.hint}", "warn")
+            messagebox.showerror("启动前检查没通过",
+                                 "\n".join(f"{c.name}: {c.detail}\n-> {c.hint}" for c in bad))
+            return
+
+        ns = cfgmod.build_args(cfg)
+        argv = [cfgmod.python_exe(), "-u", os.path.join(ROOT, "poc.py")] + cfgmod.args_to_cli(ns)[1:]
+        env = os.environ.copy()
+        env["PYTHONIOENCODING"] = "utf-8"
+        env["PYTHONUNBUFFERED"] = "1"
+        # 停止信号文件: poc.py 看到它出现就走正常清理路径
+        self.stop_file = os.path.join(tempfile.gettempdir(),
+                                      f"vt_stop_{os.getpid()}_{int(time.time())}.flag")
+        try:
+            if os.path.exists(self.stop_file):
+                os.remove(self.stop_file)
+        except OSError:
+            pass
+        env["VT_STOP_FILE"] = self.stop_file
+        self._log("启动: " + " ".join(argv))
+        try:
+            self.proc = subprocess.Popen(
+                argv, cwd=ROOT, env=env,
+                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                text=True, encoding="utf-8", errors="replace",
+                creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
+            )
+        except OSError as e:
+            self._log(f"启动失败: {e}", "err")
+            messagebox.showerror("启动失败", str(e))
+            return
+        self._set_status("运行中", "#1a7f37")
+        threading.Thread(target=self._reader, daemon=True).start()
+
+    def _reader(self):
+        proc = self.proc
+        try:
+            for line in proc.stdout:
+                self.log_q.put(line.rstrip("\n"))
+        except Exception:
+            pass
+        finally:
+            self.log_q.put(None)
+
+    def stop(self):
+        if not self.proc or self.proc.poll() is not None:
+            self._set_status("空闲", "gray")
+            return
+        self._log("停止中 …", "warn")
+        proc = self.proc
+        stop_file = self.stop_file
+        try:
+            # 1) 优雅: 写停止信号文件, 让 poc.py 走 finally 清理(收 crispasr/声卡)
+            if stop_file:
+                try:
+                    with open(stop_file, "w") as f:
+                        f.write("stop")
+                except OSError as e:
+                    self._log(f"写停止信号失败: {e}", "warn")
+            for _ in range(50):          # 等 5s
+                if proc.poll() is not None:
+                    self._set_status("空闲", "gray")
+                    self._log(f"已退出 (code={proc.returncode})")
+                    return
+                time.sleep(0.1)
+            # 2) 兜底: CTRL_BREAK, 再不行 terminate / kill
+            self._log("没在 5s 内退出, 发 CTRL_BREAK", "warn")
+            try:
+                proc.send_signal(signal.CTRL_BREAK_EVENT)
+            except (OSError, ValueError):
+                pass
+            for _ in range(30):
+                if proc.poll() is not None:
+                    self._set_status("空闲", "gray")
+                    self._log(f"已退出 (code={proc.returncode})")
+                    return
+                time.sleep(0.1)
+            self._log("还是没退, 强制结束", "warn")
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+            self._set_status("空闲", "gray")
+        finally:
+            if stop_file:
+                try:
+                    os.remove(stop_file)
+                except OSError:
+                    pass
+                self.stop_file = None
+
+    def on_close(self):
+        if self.proc and self.proc.poll() is None:
+            if not messagebox.askokcancel("退出", "正在运行, 要先停掉再退出吗?"):
+                return
+            self.stop()
+        self.root.destroy()
+
+    # ------------------------------------------------------------------ 输出
+    def _set_status(self, text, color):
+        self.status_text.configure(text=text)
+        self.status_lamp.configure(foreground=color)
+
+    def _log(self, text, tag=None):
+        self.log_lines.append((text, tag))
+        if len(self.log_lines) > 5000:
+            del self.log_lines[:1000]
+
+    def clear_log(self):
+        self.log_lines = []
+        self.log.delete("1.0", "end")
+
+    def _pump(self):
+        """把子进程输出刷到日志框(定时调用)."""
+        changed = False
+        while True:
+            try:
+                item = self.log_q.get_nowait()
+            except queue.Empty:
+                break
+            changed = True
+            if item is None:
+                code = self.proc.poll() if self.proc else None
+                self._set_status("空闲", "gray")
+                self._log(f"—— 进程退出 (code={code}) ——", "dim")
+                self.proc = None
+                break
+            tag = None
+            low = item.lower()
+            if "error" in low or "traceback" in low or "err " in low:
+                tag = "err"
+            elif "warn" in low or "warning" in low:
+                tag = "warn"
+            self._log(item, tag)
+        if changed:
+            self._flush_log()
+        self.root.after(120, self._pump)
+
+    def _flush_log(self):
+        self.log.configure(state="normal")
+        for text, tag in self.log_lines:
+            if not text:
+                continue
+            self.log.insert("end", text + "\n", tag or ())
+        self.log_lines = []
+        self.log.see("end")
+        self.log.configure(state="disabled")
+
+
+def main():
+    root = tk.Tk()
+    app = App(root)
+    root.after(120, app._pump)
+    root.mainloop()

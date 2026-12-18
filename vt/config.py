@@ -1,0 +1,257 @@
+"""配置读写: config.toml <-> dict, 以及和 poc.py 参数的互转。
+
+优先级: 命令行/界面上的值 > config.toml > poc.py 自身的默认值。
+所以没配置时行为和现在的 poc.py 完全一致。
+"""
+import argparse
+import os
+import sys
+import tomllib
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+CONFIG_PATH = os.path.join(ROOT, "config.toml")
+EXAMPLE_PATH = os.path.join(ROOT, "config.example.toml")
+
+
+# --------------------------------------------------------------------- 默认值
+# 和 poc.py 的 argparse 默认值保持一致(改 poc.py 时这里也要跟着改)
+DEFAULTS = {
+    "asr": {
+        "backend": "sherpa",
+        "endpoint_silence": 1.0,
+        "endpoint_rule1": 2.4,
+        "max_utt_secs": None,
+        "vad_threshold": 0.5,
+        "mic_gate_rms": 0.0,
+        "threads": 8,
+        "firered": {
+            "model": r"H:\Models\models\firered-asr2-aed-q8_0.gguf",
+            "exe": "",
+            "mode": "server",
+            "url": "",
+        },
+    },
+    "mt": {
+        "backend": "opus",
+        "llama_url": "http://127.0.0.1:8090",
+        "llama_timeout": 30.0,
+        "mode": "completion",
+        "max_tokens": 256,
+        "thinking": False,
+    },
+    "tts": {
+        "model_dir": os.path.join("models", "tts", "vits-piper-en_US-lessac-medium"),
+    },
+    "audio": {
+        "mic": None,
+        "out_device": None,
+        "barge_in": False,
+        "barge_rms": 0.012,
+    },
+    "llama_server": {
+        "exe": r"H:\Models\llama\llama-b12541-bin-win-cuda-12.4-x64\llama-server.exe",
+        "model": r"H:\Models\models\MiniCPM5-2B\MiniCPM5-2B-Q4_K_M.gguf",
+        "args": ["-ngl", "99", "-c", "4096", "-np", "4", "-t", "20"],
+        "host": "127.0.0.1",
+        "port": 8090,
+    },
+    "run": {
+        "latency_csv": "",
+    },
+}
+
+
+# --------------------------------------------------------------------- 读
+def load_config(path=CONFIG_PATH):
+    """读配置; 文件不存在或坏掉都退回默认值(不让工具因为配置坏掉而不能用)."""
+    cfg = _deep_copy(DEFAULTS)
+    if not path or not os.path.isfile(path):
+        return cfg, None
+    try:
+        with open(path, "rb") as f:
+            data = tomllib.load(f)
+    except (OSError, tomllib.TOMLDecodeError) as e:
+        return cfg, f"配置读不了({e}), 已用默认值"
+    _merge(cfg, data)
+    return cfg, None
+
+
+def _merge(dst, src):
+    for k, v in src.items():
+        if isinstance(v, dict) and isinstance(dst.get(k), dict):
+            _merge(dst[k], v)
+        elif v == "" and dst.get(k) is None:
+            # TOML 没有 null: 空值一律存成 "", 读回来还原成 None
+            continue
+        else:
+            dst[k] = v
+
+
+def _deep_copy(obj):
+    if isinstance(obj, dict):
+        return {k: _deep_copy(v) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return list(obj)
+    return obj
+
+
+# --------------------------------------------------------------------- 写
+def _toml_value(v):
+    if v is None:
+        return '""'          # TOML 没有 null; 空串读回来会还原成 None
+    if isinstance(v, bool):
+        return "true" if v else "false"
+    if isinstance(v, (int, float)):
+        return repr(v)
+    if isinstance(v, (list, tuple)):
+        return "[" + ", ".join(_toml_value(x) for x in v) + "]"
+    s = str(v).replace("\\", "\\\\").replace('"', '\\"')
+    return '"' + s + '"'
+
+
+def _toml_dump(cfg, prefix=()):
+    """最小 TOML 输出: 只支持本文件用到的 str/int/float/bool/列表, 够用且无依赖."""
+    lines = []
+    scalars = []
+    tables = []
+    for k, v in cfg.items():
+        if isinstance(v, dict):
+            tables.append((k, v))
+        else:
+            scalars.append((k, v))
+    for k, v in scalars:
+        lines.append(f"{k} = {_toml_value(v)}")
+    for k, v in tables:
+        name = ".".join(prefix + (k,))
+        lines.append("")
+        lines.append(f"[{name}]")
+        lines.extend(_toml_dump(v, prefix + (k,)))
+    return lines
+
+
+def save_config(cfg, path=CONFIG_PATH):
+    """写配置. 只写用户改过的键(和默认值相同的也写, 保持文件是完整的快照)."""
+    text = "\n".join(_toml_dump(cfg)).strip() + "\n"
+    header = ("# vt 小工具配置(由界面保存; 可直接手改)\n"
+              "# 改完在界面点 Reload 生效, 或重新打开工具\n")
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        f.write(header + text)
+    return path
+
+
+# ----------------------------------------------------------- 与 poc.py 参数互转
+def _opt_float(v):
+    """配置里的可空数字: 空/None/无效 -> None."""
+    if v is None:
+        return None
+    s = str(v).strip()
+    if not s:
+        return None
+    try:
+        return float(s)
+    except ValueError:
+        return None
+
+
+def build_args(cfg, overrides=None):
+    """配置 -> argparse.Namespace(字段和 poc.py 的参数同名)."""
+    a = cfg["asr"]
+    m = cfg["mt"]
+    t = cfg["tts"]
+    au = cfg["audio"]
+    fr = a["firered"]
+    ns = argparse.Namespace(
+        file=None,
+        out="out.wav",
+        mic=au["mic"],
+        out_device=au["out_device"],
+        barge_in=bool(au["barge_in"]),
+        barge_rms=float(au["barge_rms"]),
+        endpoint_silence=float(a["endpoint_silence"]),
+        endpoint_rule1=float(a["endpoint_rule1"]),
+        max_utt_secs=_opt_float(a["max_utt_secs"]),
+        vad_threshold=float(a["vad_threshold"]),
+        mic_gate_rms=float(a["mic_gate_rms"]),
+        mt_backend=m["backend"],
+        llama_url=m["llama_url"],
+        llama_timeout=float(m["llama_timeout"]),
+        mt_max_tokens=int(m["max_tokens"]),
+        mt_thinking=bool(m["thinking"]),
+        mt_mode=m["mode"],
+        latency_csv=(cfg["run"]["latency_csv"] or None),
+        tts_model_dir=t["model_dir"],
+        asr_backend=a["backend"],
+        firered_model=fr["model"],
+        firered_exe=(fr["exe"] or None),
+        firered_mode=fr["mode"],
+        firered_url=(fr["url"] or None),
+        firered_timeout=30.0,
+        firered_retries=2,
+        threads=int(a["threads"]),
+        list_devices=False,
+        check=False,
+    )
+    for k, v in (overrides or {}).items():
+        if v is not None:
+            setattr(ns, k, v)
+    return ns
+
+
+def args_to_cli(ns):
+    """Namespace -> poc.py 命令行(只传非默认/有意义的项)."""
+    argv = ["poc.py"]
+    if ns.file:
+        argv += ["--file", str(ns.file)]
+    if ns.out:
+        argv += ["--out", str(ns.out)]
+    if ns.mic is not None:
+        argv += ["--mic", str(ns.mic)]
+    if ns.out_device is not None:
+        argv += ["--out-device", str(ns.out_device)]
+    if ns.barge_in:
+        argv += ["--barge-in"]
+    argv += ["--barge-rms", str(ns.barge_rms)]
+    argv += ["--endpoint-silence", str(ns.endpoint_silence)]
+    argv += ["--endpoint-rule1", str(ns.endpoint_rule1)]
+    if ns.max_utt_secs is not None:
+        argv += ["--max-utt-secs", str(ns.max_utt_secs)]
+    argv += ["--vad-threshold", str(ns.vad_threshold)]
+    argv += ["--mic-gate-rms", str(ns.mic_gate_rms)]
+    argv += ["--mt-backend", ns.mt_backend]
+    if ns.mt_backend == "llama":
+        argv += ["--llama-url", ns.llama_url]
+        argv += ["--llama-timeout", str(ns.llama_timeout)]
+        argv += ["--mt-mode", ns.mt_mode]
+        argv += ["--mt-max-tokens", str(ns.mt_max_tokens)]
+        if ns.mt_thinking:
+            argv += ["--mt-thinking"]
+    if ns.latency_csv:
+        argv += ["--latency-csv", str(ns.latency_csv)]
+    argv += ["--tts-model-dir", ns.tts_model_dir]
+    argv += ["--asr-backend", ns.asr_backend]
+    if ns.asr_backend == "firered":
+        argv += ["--firered-model", ns.firered_model]
+        if ns.firered_exe:
+            argv += ["--firered-exe", ns.firered_exe]
+        argv += ["--firered-mode", ns.firered_mode]
+        if ns.firered_url:
+            argv += ["--firered-url", ns.firered_url]
+    argv += ["--threads", str(ns.threads)]
+    return argv
+
+
+def resolve_path(p):
+    """配置里的相对路径按仓库根目录解析(相对路径要跟着仓库走)."""
+    if not p:
+        return p
+    if os.path.isabs(p):
+        return p
+    return os.path.normpath(os.path.join(ROOT, p))
+
+
+def python_exe():
+    """优先用仓库自己的 .venv, 退回当前解释器."""
+    cand = os.path.join(ROOT, ".venv", "Scripts", "python.exe")
+    if os.path.isfile(cand):
+        return cand
+    return sys.executable
