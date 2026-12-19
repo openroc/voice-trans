@@ -424,6 +424,168 @@ def test_args_to_cli():
     check("ASR=firered 时也传 endpoint 参数", "--endpoint-silence" in argv, str(argv))
 
 
+def test_doctor_alert():
+    """doctor: 提示音开着但文件不在得报错; 关着就没这回事"""
+    sys.path.insert(0, os.path.join(ROOT, "vt"))
+    from vt import config as vc
+    from vt import doctor as doc
+    cfg, _ = vc.load_config(os.path.join(tempfile.gettempdir(), "no_such_config.toml"))
+    c = doc.check_alert(cfg)
+    check("提示音没开时 doctor 不报错", c.level == doc.OK, c.detail)
+    cfg["audio"]["alert_enabled"] = True
+    cfg["audio"]["alert_wav"] = os.path.join("vt", "assets", "alert.wav")
+    c = doc.check_alert(cfg)
+    check("提示音文件在时 doctor 通过", c.level == doc.OK, c.detail)
+    cfg["audio"]["alert_wav"] = os.path.join("vt", "assets", "no_such_sound.wav")
+    c = doc.check_alert(cfg)
+    check("提示音文件不在时 doctor 报错", c.level == doc.ERROR, c.detail)
+
+
+def test_alert_config():
+    """提示音: 关着就不传参数, 开着了才传 wav 和间隔"""
+    sys.path.insert(0, os.path.join(ROOT, "vt"))
+    from vt import config as vc
+    cfg, _ = vc.load_config(os.path.join(tempfile.gettempdir(), "no_such_config.toml"))
+    cfg["audio"]["alert_enabled"] = False
+    argv = vc.args_to_cli(vc.build_args(cfg))
+    check("提示音关着时不传 --alert-wav", "--alert-wav" not in argv, str(argv))
+    check("默认配置里提示音是关的(行为和以前一样)",
+          cfg["audio"]["alert_enabled"] is False)
+
+    cfg["audio"]["alert_enabled"] = True
+    cfg["audio"]["alert_wav"] = os.path.join("vt", "assets", "alert.wav")
+    cfg["audio"]["alert_delay"] = 1.5
+    ns = vc.build_args(cfg)
+    argv = vc.args_to_cli(ns)
+    check("提示音开着了传 --alert-wav", "--alert-wav" in argv, str(argv))
+    check("提示音开着了传 --alert-delay", "--alert-delay" in argv, str(argv))
+    check("提示音间隔按配置来", "1.5" in argv, str(argv))
+    check("提示音路径解析成绝对路径",
+          os.path.isabs(ns.alert_wav) and os.path.isfile(ns.alert_wav), str(ns.alert_wav))
+
+
+def test_alert_sound():
+    """提示音: wav 能读出来; 放完提示音要再等配置的间隔才放英文"""
+    path = os.path.join(ROOT, "vt", "assets", "alert.wav")
+    check("提示音文件在仓库里", os.path.isfile(path), path)
+    if not os.path.isfile(path):
+        return
+    loaded = poc.load_wav_mono(path)
+    check("提示音能读出来", loaded is not None)
+    if loaded is None:
+        return
+    samples, sr = loaded
+    check("提示音读成单声道", samples.ndim == 1, str(samples.shape))
+    check("提示音不是空的", len(samples) > 1000, str(len(samples)))
+    check("提示音采样率对得上", sr > 0, str(sr))
+
+    # 用一个 0.1s 的小 wav 测时间, 别让测试等一秒多
+    import struct
+    import wave
+    tmp = os.path.join(tempfile.mkdtemp(), "beep.wav")
+    with wave.open(tmp, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(8000)
+        w.writeframes(b"".join(struct.pack("<h", 0) for _ in range(800)))
+
+    t = object.__new__(poc.Tts)
+    t._alert = poc.load_wav_mono(tmp)
+    t.alert_delay = 0.2
+    written = []
+
+    class FakeOut:
+        def write(self, data):
+            written.append(data)
+
+    t0 = time.perf_counter()
+    ok = t._play_alert(FakeOut(), 8000, 1)
+    spent = time.perf_counter() - t0
+    check("提示音写进了输出流", len(written) == 1, str(len(written)))
+    check("提示音放完了才算完", ok is True)
+    check("放提示音+等间隔 >= 提示音时长+间隔",
+          spent >= 0.1 + 0.2 - 0.02, f"{spent:.3f}s")
+
+    # 不给提示音文件时直接跳过, 不该有任何等待
+    t2 = object.__new__(poc.Tts)
+    t2._alert = None
+    t2.alert_delay = 5.0
+    written2 = []
+
+    class FakeOut2:
+        def write(self, data):
+            written2.append(data)
+
+    t0 = time.perf_counter()
+    t2._play_alert(FakeOut2(), 8000, 1)
+    spent2 = time.perf_counter() - t0
+    check("没配提示音就什么都不放", not written2, str(len(written2)))
+    check("没配提示音时不等待", spent2 < 0.2, f"{spent2:.3f}s")
+
+    # 采样率/声道不对时得转成输出流要的格式
+    written3 = []
+
+    class FakeOut3:
+        def write(self, data):
+            written3.append(data)
+
+    t._play_alert(FakeOut3(), 16000, 2)
+    check("提示音按输出流的采样率重采样",
+          abs(len(written3[0]) - 1600) < 200, str(written3[0].shape))
+    check("提示音按输出流的声道数铺开", written3[0].shape[1] == 2, str(written3[0].shape))
+
+
+def test_alert_before_english():
+    """放英文之前得先放提示音(顺序不能反), 中间还得隔够配置的秒数"""
+    t = object.__new__(poc.Tts)
+
+    class FakeTts:
+        sample_rate = 22050
+
+        def generate(self, text, sid=0, speed=1.0, callback=None):
+            callback(np.zeros(100, dtype=np.float32), 1)
+
+    t.tts = FakeTts()
+
+    import struct
+    import wave
+    tmp = os.path.join(tempfile.mkdtemp(), "beep.wav")
+    with wave.open(tmp, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(8000)
+        w.writeframes(b"".join(struct.pack("<h", 1000) for _ in range(800)))
+    t._alert = poc.load_wav_mono(tmp)
+    t.alert_delay = 0.3
+
+    writes = []
+
+    class FakeOut:
+        def write(self, data):
+            writes.append(data)
+
+        def abort(self):
+            pass
+
+        def stop(self):
+            pass
+
+        def close(self):
+            pass
+
+    t._open_output_stream = lambda device, sr: (FakeOut(), 22050, 1)
+    t0 = time.perf_counter()
+    t.synth("Hello there.", play=True)
+    spent = time.perf_counter() - t0
+    check("提示音和英文各写了一次", len(writes) == 2, str(len(writes)))
+    if len(writes) == 2:
+        check("先写的是提示音(比英文那一块长)",
+              len(writes[0]) > len(writes[1]), str([len(w) for w in writes]))
+    check("提示音和英文之间确实隔了间隔", spent >= 0.1 + 0.3 - 0.02, f"{spent:.3f}s")
+
+
+
+
 def test_dev_label_parse():
     """设备下拉框的显示串 <-> 编号: 只看开头数字, 名字里带横杠/括号也不影响"""
     sys.path.insert(0, os.path.join(ROOT, "vt"))
@@ -471,6 +633,57 @@ def test_gui_smoke():
         check("设备选系统默认 -> None",
               app.collect()["audio"]["out_device"] is None)
         check("设备下拉框有候选", len(app.mic_cb["values"]) >= 1)
+    finally:
+        try:
+            root.destroy()
+        except Exception:
+            pass
+
+
+def test_gui_alert_controls():
+    """提示音的界面控件: 勾选开关、文件路径、间隔秒数"""
+    try:
+        import tkinter as tk
+    except ImportError:
+        print("skip  提示音界面: 没装 tkinter")
+        return
+    try:
+        root = tk.Tk()
+    except Exception as e:
+        print(f"skip  提示音界面: 建不了窗口({e})")
+        return
+    path = os.path.join(tempfile.mkdtemp(), "config.toml")
+    try:
+        sys.path.insert(0, os.path.join(ROOT, "vt"))
+        from vt import gui
+        app = gui.App(root, config_path=path, with_tray=False)
+        cfg = app.collect()
+        check("提示音默认是关的", cfg["audio"]["alert_enabled"] is False)
+        check("提示音文件默认指向仓库里的素材",
+              cfg["audio"]["alert_wav"].endswith("alert.wav"),
+              cfg["audio"]["alert_wav"])
+        check("提示音间隔默认 1 秒", cfg["audio"]["alert_delay"] == 1.0,
+              str(cfg["audio"]["alert_delay"]))
+        check("关着的时候输入框是灰的",
+              app.alert_wav_e.instate(["disabled"]),
+              str(app.alert_wav_e.cget("state")))
+        app.vars["audio.alert_enabled"].set(True)
+        root.update()
+        check("勾上后提示音文件框可编辑",
+              not app.alert_wav_e.instate(["disabled"]),
+              str(app.alert_wav_e.cget("state")))
+        app.vars["audio.alert_delay"].set("2.5")
+        cfg = app.collect()
+        check("界面上的间隔能收回配置", cfg["audio"]["alert_delay"] == 2.5,
+              str(cfg["audio"]["alert_delay"]))
+        check("勾上后配置里是开的", cfg["audio"]["alert_enabled"] is True)
+        app.vars["audio.alert_enabled"].set(False)
+        root.update()
+        check("取消勾选后输入框变灰",
+              app.alert_wav_e.instate(["disabled"]),
+              str(app.alert_wav_e.cget("state")))
+        check("取消勾选不把路径清掉",
+              app.collect()["audio"]["alert_wav"].endswith("alert.wav"))
     finally:
         try:
             root.destroy()
@@ -852,8 +1065,13 @@ def main():
         test_make_asr_passes_rule1,
         test_config_roundtrip,
         test_args_to_cli,
+        test_alert_config,
+        test_doctor_alert,
+        test_alert_sound,
+        test_alert_before_english,
         test_dev_label_parse,
         test_gui_smoke,
+        test_gui_alert_controls,
         test_gui_autosave,
         test_no_console_window,
         test_icon_asset,

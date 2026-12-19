@@ -47,6 +47,10 @@ DEFAULTS = {
         "out_device": None,
         "barge_in": False,
         "barge_rms": 0.012,
+        # 播英文语音之前的提示音: alert_enabled 关掉就完全不影响现有行为
+        "alert_enabled": False,
+        "alert_wav": os.path.join("vt", "assets", "alert.wav"),
+        "alert_delay": 1.0,
     },
     "llama_server": {
         "exe": r"H:\Models\llama\llama-b12541-bin-win-cuda-12.4-x64\llama-server.exe",
@@ -167,6 +171,8 @@ def build_args(cfg, overrides=None):
         out_device=au["out_device"],
         barge_in=bool(au["barge_in"]),
         barge_rms=float(au["barge_rms"]),
+        alert_wav=(resolve_path(au["alert_wav"]) if au.get("alert_enabled") else None),
+        alert_delay=float(au.get("alert_delay") or 0.0),
         endpoint_silence=float(a["endpoint_silence"]),
         endpoint_rule1=float(a["endpoint_rule1"]),
         max_utt_secs=_opt_float(a["max_utt_secs"]),
@@ -211,6 +217,9 @@ def args_to_cli(ns):
     if ns.barge_in:
         argv += ["--barge-in"]
     argv += ["--barge-rms", str(ns.barge_rms)]
+    if ns.alert_wav:
+        argv += ["--alert-wav", str(ns.alert_wav)]
+        argv += ["--alert-delay", str(ns.alert_delay)]
     argv += ["--endpoint-silence", str(ns.endpoint_silence)]
     argv += ["--endpoint-rule1", str(ns.endpoint_rule1)]
     if ns.max_utt_secs is not None:

@@ -251,6 +251,33 @@ class App:
         r = self._row(p, r, "TTS 音色目录", self._var("tts.model_dir", t["model_dir"]), width=44)
         ttk.Button(p, text="…", width=3,
                    command=lambda: self._pick_dir("tts.model_dir")).grid(row=r - 1, column=2)
+
+        # 播英文语音之前放提示音(默认关; 关着的时候行为和以前完全一样)
+        self.vars["audio.alert_enabled"] = self._bvar("audio.alert_enabled", au["alert_enabled"])
+        ttk.Checkbutton(p, text="播英文语音之前放提示音",
+                        variable=self.vars["audio.alert_enabled"]).grid(row=r, column=0, sticky="w", pady=3)
+        r += 1
+        ttk.Label(p, text="提示音文件").grid(row=r, column=0, sticky="w", pady=3)
+        self.alert_wav_e = ttk.Entry(
+            p, textvariable=self._var("audio.alert_wav", au["alert_wav"]), width=44)
+        self.alert_wav_e.grid(row=r, column=1, sticky="ew", pady=3)
+        ttk.Button(p, text="…", width=3,
+                   command=lambda: self._pick_file("audio.alert_wav")).grid(row=r, column=2)
+        r += 1
+        ttk.Label(p, text="提示音到英文的间隔(秒)").grid(row=r, column=0, sticky="w", pady=3)
+        self.alert_delay_e = ttk.Entry(
+            p, textvariable=self._var("audio.alert_delay", au["alert_delay"]))
+        self.alert_delay_e.grid(row=r, column=1, sticky="ew", pady=3)
+        r += 1
+
+        def _sync_alert_state(*_):
+            st = "normal" if self.vars["audio.alert_enabled"].get() else "disabled"
+            self.alert_wav_e.configure(state=st)
+            self.alert_delay_e.configure(state=st)
+
+        self.vars["audio.alert_enabled"].trace_add("write", _sync_alert_state)
+        _sync_alert_state()
+
         self.vars["audio.barge_in"] = self._bvar("audio.barge_in", au["barge_in"])
         ttk.Checkbutton(p, text="允许抢话打断(必须戴耳机)",
                         variable=self.vars["audio.barge_in"]).grid(row=r, column=0, sticky="w", pady=3)
@@ -317,6 +344,9 @@ class App:
         cfg["audio"]["out_device"] = _dev_parse(self._get("audio.out_device"))
         cfg["audio"]["barge_in"] = self._get_bool("audio.barge_in")
         cfg["audio"]["barge_rms"] = self._get_num("audio.barge_rms", 0.012)
+        cfg["audio"]["alert_enabled"] = self._get_bool("audio.alert_enabled")
+        cfg["audio"]["alert_wav"] = (self._get("audio.alert_wav") or "").strip()
+        cfg["audio"]["alert_delay"] = self._get_num("audio.alert_delay", 1.0)
         cfg["tts"]["model_dir"] = (self._get("tts.model_dir") or "").strip()
         cfg["run"]["latency_csv"] = (self._get("run.latency_csv") or "").strip()
         return cfg
@@ -361,6 +391,9 @@ class App:
              DEV_DEFAULT if c["audio"]["out_device"] is None else c["audio"]["out_device"])
         setv("audio.barge_in", c["audio"]["barge_in"])
         setv("audio.barge_rms", c["audio"]["barge_rms"])
+        setv("audio.alert_enabled", c["audio"]["alert_enabled"])
+        setv("audio.alert_wav", c["audio"]["alert_wav"])
+        setv("audio.alert_delay", c["audio"]["alert_delay"])
         setv("tts.model_dir", c["tts"]["model_dir"])
         setv("run.latency_csv", c["run"]["latency_csv"])
 

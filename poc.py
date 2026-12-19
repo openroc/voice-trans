@@ -946,8 +946,35 @@ def split_text(text, max_chars=80):
     return out
 
 
+def load_wav_mono(path):
+    """读 wav -> (float32 单声道 samples, 采样率). 只用标准库 wave, 读不了返回 None."""
+    import wave
+    try:
+        with wave.open(path, "rb") as w:
+            nch = w.getnchannels()
+            sw = w.getsampwidth()
+            sr = w.getframerate()
+            raw = w.readframes(w.getnframes())
+    except Exception as e:
+        print(f"[TTS ] 提示音读不了({e}): {path}")
+        return None
+    if sw == 2:
+        x = np.frombuffer(raw, dtype="<i2").astype(np.float32) / 32768.0
+    elif sw == 1:
+        x = (np.frombuffer(raw, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
+    elif sw == 4:
+        x = np.frombuffer(raw, dtype="<i4").astype(np.float32) / 2147483648.0
+    else:
+        print(f"[TTS ] 提示音采样宽度不支持({sw} 字节): {path}")
+        return None
+    if nch > 1:
+        x = x.reshape(-1, nch).mean(axis=1)
+    return np.asarray(x, dtype=np.float32), sr
+
+
 class Tts:
-    def __init__(self, model_dir=DEFAULT_TTS_DIR, num_threads=4):
+    def __init__(self, model_dir=DEFAULT_TTS_DIR, num_threads=4,
+                 alert_wav=None, alert_delay=0.0):
         model_path = _find_tts_onnx(model_dir)
         cfg = sherpa_onnx.OfflineTtsConfig(
             model=sherpa_onnx.OfflineTtsModelConfig(
@@ -965,6 +992,19 @@ class Tts:
         )
         self.tts = sherpa_onnx.OfflineTts(cfg)
         self.sample_rate = self.tts.sample_rate
+        # 播英文前的提示音: alert_wav 给路径, alert_delay 是提示音到英文之间的秒数
+        self.alert_wav = alert_wav
+        self.alert_delay = max(0.0, float(alert_delay or 0.0))
+        self._alert = None
+        if alert_wav:
+            self._alert = load_wav_mono(alert_wav)
+            if self._alert is not None:
+                sr = self._alert[1]
+                dur = len(self._alert[0]) / float(sr)
+                print(f"[TTS ] 提示音: {alert_wav} ({dur:.2f}s, {sr}Hz) "
+                      f"-> 英文前等 {self.alert_delay:.1f}s")
+            else:
+                print(f"[TTS ] 提示音不可用, 这次不放: {alert_wav}")
 
     def _open_output_stream(self, device, preferred_sr):
         # Prefer device default rate first (VoiceMeeter/virtual devices often expect 48000Hz).
@@ -1025,6 +1065,39 @@ class Tts:
             print(f"[TTS ] 输出写入失败: {e}")
             return False
 
+    def _play_alert(self, out, out_sr, out_ch, should_stop=None):
+        """播英文之前先放提示音, 放完再等 alert_delay 秒。
+
+        返回 True 表示"提示音流程走完了"(不管有没有真的放)。
+        """
+        if self._alert is None or out is None:
+            return True
+        samples, sr = self._alert
+        try:
+            arr = samples if out_sr == sr else resample_audio(samples, sr, out_sr)
+            if out_ch > 1:
+                arr = np.repeat(arr.reshape(-1, 1), out_ch, axis=1)
+            else:
+                arr = arr.reshape(-1, 1)
+            dur = len(arr) / float(out_sr)
+        except Exception as e:
+            print(f"[TTS ] 提示音处理失败: {e}")
+            return True
+        t0 = time.perf_counter()
+        try:
+            out.write(arr)
+        except Exception as e:
+            print(f"[TTS ] 提示音播放失败: {e}")
+            return True
+        # write() 只保证数据进了声卡缓冲, 不保证已经放完: 补上没放完的那段时间
+        wait = max(0.0, dur - (time.perf_counter() - t0)) + self.alert_delay
+        deadline = time.perf_counter() + wait
+        while time.perf_counter() < deadline:
+            if should_stop and should_stop():
+                return False
+            time.sleep(0.02)
+        return True
+
     def synth(self, text, should_stop=None, play=False, out_holder=None, out_device=None):
         """Synthesize text in punctuation chunks. Returns (samples, sr, t_first_chunk, n_chunks).
 
@@ -1047,6 +1120,7 @@ class Tts:
         out_sr = sr
         out_ch = 1
         n_done = 0
+        alert_done = False
 
         if play and chunks:
             out, out_sr, out_ch = self._open_output_stream(out_device, sr)
@@ -1059,7 +1133,7 @@ class Tts:
                     break
 
                 def cb(samples, progress):
-                    nonlocal t_first
+                    nonlocal t_first, alert_done
                     if should_stop and should_stop():
                         return 0
                     arr = np.asarray(samples, dtype=np.float32).reshape(-1)
@@ -1069,6 +1143,11 @@ class Tts:
                         t_first = time.perf_counter()
                     all_samples.append(arr)
                     if out is not None:
+                        # 第一块之前先放提示音(提示音 -> 等 alert_delay -> 英文)
+                        if not alert_done:
+                            alert_done = True
+                            if not self._play_alert(out, out_sr, out_ch, should_stop):
+                                return 0
                         if not self._write_chunk(out, arr, sr, out_sr, out_ch):
                             return 0
                     return 0 if (should_stop and should_stop()) else 1
@@ -1301,7 +1380,9 @@ def run_live(args):
         if stop_flag.is_set():
             print("启动阶段收到停止信号, 退出")
             return
-        tts = Tts(model_dir=args.tts_model_dir)
+        tts = Tts(model_dir=args.tts_model_dir,
+                   alert_wav=getattr(args, "alert_wav", None),
+                   alert_delay=getattr(args, "alert_delay", 0.0))
         if stop_flag.is_set():
             print("启动阶段收到停止信号, 退出")
             return
@@ -1611,6 +1692,10 @@ def main():
     ap.add_argument("--latency-csv", default=None,
                     help="把每句的分段延时写成 CSV(端点->文本/排队/MT/TTS首包/端到端)")
     ap.add_argument("--tts-model-dir", default=DEFAULT_TTS_DIR, help="Piper VITS 模型目录(可换男声模型目录)")
+    ap.add_argument("--alert-wav", default=None,
+                    help="播英文语音之前先放的提示音(wav 路径); 不给就不放")
+    ap.add_argument("--alert-delay", type=float, default=0.0,
+                    help="提示音放到英文语音之间的间隔秒数(默认0, 只在有 --alert-wav 时有效)")
     ap.add_argument("--asr-backend", choices=["sherpa", "firered"], default="sherpa",
                     help="ASR 后端: sherpa(sherpa-onnx paraformer,默认) / firered(FireRedASR2-AED GGUF + CrispASR runtime)")
     ap.add_argument("--firered-model", default=r"H:\Models\models\firered-asr2-aed-q8_0.gguf",

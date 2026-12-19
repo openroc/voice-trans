@@ -4,9 +4,10 @@
   1. 关键依赖能不能 import
   2. 模型/运行时文件在不在(ASR / TTS / VAD / crispasr)
   3. 音频设备编号还有效吗
-  4. llama-server 通不通(仅 MT=llama)
-  5. 有没有残留的 crispasr 进程(每个约 1.4GB 显存)
-  6. 相关端口有没有被占
+  4. 提示音文件在不在(仅开了提示音时)
+  5. llama-server 通不通(仅 MT=llama)
+  6. 有没有残留的 crispasr 进程(每个约 1.4GB 显存)
+  7. 相关端口有没有被占
 """
 import importlib
 import os
@@ -98,6 +99,28 @@ def check_tts(cfg):
     return Check(OK, "TTS 模型", os.path.basename(onnx))
 
 
+def check_alert(cfg):
+    """提示音: 开着的时候文件必须在, 不然就播不出来"""
+    au = cfg["audio"]
+    if not au.get("alert_enabled"):
+        return Check(OK, "提示音", "没开(播英文前不放提示音)")
+    p = cfgmod.resolve_path(au.get("alert_wav") or "")
+    if not p or not os.path.isfile(p):
+        return Check(ERROR, "提示音", f"文件不存在: {p or '(空)'}",
+                    "在界面里选一个 wav, 或取消勾选")
+    try:
+        import poc
+        loaded = poc.load_wav_mono(p)
+    except Exception as e:
+        return Check(ERROR, "提示音", f"读不了: {e}", "换成一个正常的 wav")
+    if loaded is None:
+        return Check(ERROR, "提示音", f"读不了: {p}", "换成一个正常的 wav")
+    samples, sr = loaded
+    return Check(OK, "提示音",
+                 f"{os.path.basename(p)} ({len(samples)/sr:.2f}s) "
+                 f"-> 英文前等 {float(au.get('alert_delay') or 0):.1f}s")
+
+
 def check_devices(cfg):
     try:
         import sounddevice as sd
@@ -161,8 +184,8 @@ def check_ports(cfg):
 # --------------------------------------------------------------------- 组装
 def run_checks(cfg):
     checks = [check_imports(cfg), check_asr_files(cfg), check_tts(cfg),
-              check_devices(cfg), check_llama(cfg), check_crispasr(cfg),
-              check_ports(cfg)]
+              check_devices(cfg), check_alert(cfg), check_llama(cfg),
+              check_crispasr(cfg), check_ports(cfg)]
     return checks
 
 

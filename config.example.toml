@@ -37,6 +37,9 @@ mic = 60                     # 输入设备编号; 留空 = 系统默认
 out_device = 56              # 输出设备编号(虚拟麦克风用 CABLE Input)
 barge_in = false             # 允许抢话打断(必须戴耳机)
 barge_rms = 0.012
+alert_enabled = false        # 播英文语音之前先放提示音
+alert_wav = "vt\\assets\\alert.wav"   # 提示音 wav 路径(相对路径按仓库根目录解析)
+alert_delay = 1.0            # 提示音放到英文语音之间的间隔秒数
 
 [llama_server]               # Doctor 拉起 llama-server 时用
 exe = "H:\\Models\\llama\\llama-b12541-bin-win-cuda-12.4-x64\\llama-server.exe"
