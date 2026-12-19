@@ -701,6 +701,75 @@ def make_asr(args, silence=None):
     )
 
 
+# ---------------------------------------------------------------------- 句子队列
+class JobQueue:
+    """实时链路的句子队列: 打断(barge-in)时不能把句子弄丢。
+
+    - gen: barge-in 时递增, 用来作废"正在播的那句"(它会被打断掉)
+    - bump(): 打断时把排队里的任务盖上新 gen 放回去 —— 排队没播的句子不能丢
+    - replay: 被打断的那些句单独存一份, 等用户说完(不说话了)再优先播,
+      这样它们既不丢, 也不会刚重播又被抢话打断
+    """
+
+    def __init__(self):
+        self.q = queue.Queue()
+        self.gen = 0
+        self.replay = []
+        self.lock = threading.Lock()
+
+    def put(self, zh, meta):
+        """新识别出来的句子入队(带上当前 generation)."""
+        with self.lock:
+            self.q.put((self.gen, zh, meta))
+
+    def take(self, timeout=0.2):
+        """取排队的下一个任务; 没有就返回 None."""
+        try:
+            return self.q.get(timeout=timeout)
+        except queue.Empty:
+            return None
+
+    def take_replay(self):
+        """取"被打断要重播"的第一句(优先播); 没有就返回 None."""
+        with self.lock:
+            if not self.replay:
+                return None
+            return self.replay.pop(0)
+
+    def requeue(self, zh, meta):
+        """被打断的那句存进重播队列(等用户不说话了再播)."""
+        with self.lock:
+            self.replay.append((self.gen, zh, meta))
+
+    def pending_replay(self):
+        with self.lock:
+            return len(self.replay)
+
+    def bump(self):
+        """打断: 作废正在播的那句, 但排队的句子留着(盖新 gen 放回去). 返回保留了几句."""
+        with self.lock:
+            self.gen += 1
+            g = self.gen
+            items = []
+            while True:
+                try:
+                    items.append(self.q.get_nowait())
+                except queue.Empty:
+                    break
+            for it in items:
+                self.q.put((g, it[1], it[2]))
+            return len(items)
+
+    def clear(self):
+        with self.lock:
+            self.replay = []
+            while True:
+                try:
+                    self.q.get_nowait()
+                except queue.Empty:
+                    break
+
+
 # ---------------------------------------------------------------------- translate
 class OpusTranslator:
     def __init__(self):
@@ -825,6 +894,23 @@ class LlamaTranslator:
                 content = content[len(prefix):].strip()
         return content
 
+    def _post_chat(self, text):
+        """临时用 chat 模式问一次(不改 self.mode)."""
+        old = self.mode
+        self.mode = "chat"
+        try:
+            return self._post(text)
+        finally:
+            self.mode = old
+
+    @staticmethod
+    def _ok_translation(out):
+        """译文得真的是英文: 空的、或者还带着中文(模型原样回抄), 都算没翻出来."""
+        out = (out or "").strip()
+        if not out:
+            return False
+        return not re.search(r"[\u4e00-\u9fff]", out)
+
     def translate(self, text):
         text = " ".join(str(text).split()).strip()
         if not text:
@@ -832,7 +918,7 @@ class LlamaTranslator:
         err = None
         for attempt in range(self.retries):
             try:
-                return self._post(text)
+                out = self._post(text)
             except urllib.error.HTTPError as e:
                 body = ""
                 try:
@@ -861,6 +947,24 @@ class LlamaTranslator:
                     time.sleep(1.0 + attempt)
                     continue
                 raise err
+            if self._ok_translation(out):
+                return out
+            # 模型这次没给出合格的译文: 常见于它先输出 "\n\n" 正好撞上停止词 "\n\n"
+            # (content 是空的), 或者干脆把中文原样抄回来. 换个采样再试,
+            # 别把这句静默丢掉(丢了这句就没人说话了)
+            err = RuntimeError("llama-server 没给出合格的译文(空的或没翻)")
+            if attempt < self.retries - 1:
+                print(f"[MT  ] 第 {attempt + 1} 次翻译不合格, 重试")
+                continue
+        # completion 模式一直不行: 用 chat 模式兜底(强 system prompt 逼它翻译)
+        if self.mode == "completion":
+            try:
+                out = self._post_chat(text)
+            except Exception:
+                out = ""
+            if self._ok_translation(out):
+                print("[MT  ] completion 失败, 已用 chat 模式兜底")
+                return out
         raise err
 
 
@@ -1396,7 +1500,7 @@ def run_live(args):
         print("说中文, 停顿后听英文. Ctrl+C 退出.\n")
 
         audio_q = queue.Queue()
-        jobs = queue.Queue()
+        jobs = JobQueue()
         playing = threading.Event()
         rec = LatencyRecorder(getattr(args, "latency_csv", None))
 
@@ -1405,23 +1509,28 @@ def run_live(args):
 
         interrupt = threading.Event()
         current_out = {"stream": None}
-        gen = {"n": 0}  # barge-in generation: worker 只处理当前 generation 的任务
-        gen_lock = threading.Lock()
+        last_voice_t = [0.0]   # 最后一次检测到人声的时间(worker 用它判断用户说完没)
 
         def worker():
             while not stop_flag.is_set():
-                try:
-                    item = jobs.get(timeout=0.2)
-                except queue.Empty:
+                item = None
+                # 被打断的那句优先播, 但要等用户先说完(1s 没人声)再播:
+                # 用户还在说话就播, 等下又被打断, 还是等于丢
+                if time.perf_counter() - last_voice_t[0] >= 1.0:
+                    item = jobs.take_replay()
+                if item is None:
+                    item = jobs.take(timeout=0.2)
+                if item is None:
                     continue
                 if stop_flag.is_set():
                     continue
                 job_gen, zh, meta = item
-                # barge-in 后 generation 会递增; 过期任务直接丢弃, 避免播报旧句
+                # barge-in 后 generation 会递增; 过期任务重新排队(不丢句子), 避免播报旧句
                 t_job = time.perf_counter()
-                with gen_lock:
-                    cur_gen = gen["n"]
+                with jobs.lock:
+                    cur_gen = jobs.gen
                     if job_gen != cur_gen:
+                        jobs.q.put((cur_gen, zh, meta))
                         continue
                     # 只有当前 generation 的任务才允许清掉打断标志; 与 barge-in 的 gen++/set 同锁避免竞态
                     interrupt.clear()
@@ -1429,24 +1538,32 @@ def run_live(args):
                     t0 = time.perf_counter()
                     en = tr.translate(zh)
                     t_mt = time.perf_counter() - t0
-                    with gen_lock:
-                        cur_gen = gen["n"]
-                    if not en or interrupt.is_set() or stop_flag.is_set() or job_gen != cur_gen:
+                    with jobs.lock:
+                        cur_gen = jobs.gen
+                    if not en:
+                        # 翻译是空的: 说出来(不然用户只看到"没反应", 以为卡住了)
+                        print(f"[worker] 译文是空的, 这句跳过: {zh!r}")
+                        continue
+                    if interrupt.is_set() or stop_flag.is_set() or job_gen != cur_gen:
                         continue
                     t0 = time.perf_counter()
                     playing.set()
                     samples, sr, t_first, n_chunks = tts.synth(
                         en,
-                        should_stop=lambda: stop_flag.is_set() or interrupt.is_set() or (job_gen != gen["n"]),
+                        should_stop=lambda: stop_flag.is_set() or interrupt.is_set() or (job_gen != jobs.gen),
                         play=True,
                         out_holder=current_out,
                         out_device=args.out_device,
                     )
                     t_tts = time.perf_counter() - t0
-                    with gen_lock:
-                        cur_gen = gen["n"]
+                    with jobs.lock:
+                        cur_gen = jobs.gen
                     if interrupt.is_set() or stop_flag.is_set() or job_gen != cur_gen:
-                        # 被抢话中断/过期的不打印"完成"结果
+                        # 被抢话中断/过期的不打印"完成"结果;
+                        # 没停机的话把这句存进重播队列, 等用户说完再从头播(不丢句子)
+                        if not stop_flag.is_set():
+                            jobs.requeue(zh, meta)
+                            print("        [barge-in] 这句等用户说完再重播")
                         continue
                     if len(samples) == 0:
                         print(f"[worker] TTS 无输出(译文无可朗读内容): {en!r}")
@@ -1498,19 +1615,14 @@ def run_live(args):
         resample_state = {}
 
         def clear_jobs():
-            try:
-                while True:
-                    jobs.get_nowait()
-            except queue.Empty:
-                pass
+            jobs.clear()
 
         def do_barge_in():
             nonlocal barge_reported
-            # 先让旧 generation 失效, 再清队列/中断输出, 避免 worker 处理到已出队的过期任务
-            with gen_lock:
-                gen["n"] += 1
+            # 先让旧 generation 失效, 再中断输出, 避免 worker 处理到已出队的过期任务
+            # 注意: 不清队列 —— 排队没播的句子要留着, 等播完继续播
+            kept = jobs.bump()
             interrupt.set()
-            clear_jobs()
             s = current_out.get("stream")
             if s is not None:
                 try:
@@ -1518,7 +1630,7 @@ def run_live(args):
                 except Exception:
                     pass
             if not barge_reported:
-                print("        [barge-in] 停止播报/清空队列")
+                print(f"        [barge-in] 停止播报; 排队的 {kept} 句留着, 播完继续")
                 barge_reported = True
 
         mic_sr = SAMPLE_RATE
@@ -1582,6 +1694,7 @@ def run_live(args):
                         if t_speech_start is None:
                             t_speech_start = now
                         t_voice_end = now
+                        last_voice_t[0] = now
 
                     chunk16 = chunk if mic_sr == SAMPLE_RATE else resample_audio(chunk, mic_sr, SAMPLE_RATE, resample_state)
                     for i in range(0, len(chunk16), FRAME_SIZE):
@@ -1615,9 +1728,7 @@ def run_live(args):
                             print(f"         speech->endpoint {1000 * (t_end - t_speech_start):.0f}ms{forced_tag}")
                         t_speech_start = None
                         t_voice_end = None
-                        with gen_lock:
-                            cur_gen = gen["n"]
-                        jobs.put((cur_gen, zh, meta))
+                        jobs.put(zh, meta)
             except KeyboardInterrupt:
                 pass
             finally:

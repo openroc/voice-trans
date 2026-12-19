@@ -424,6 +424,105 @@ def test_args_to_cli():
     check("ASR=firered 时也传 endpoint 参数", "--endpoint-silence" in argv, str(argv))
 
 
+def test_job_queue_barge_in_keeps_pending():
+    """打断(barge-in)不能把排队没播的句子弄丢, 也不能作废它们"""
+    jq = poc.JobQueue()
+    jq.put("第一句", {})
+    jq.put("第二句", {})
+    jq.put("第三句", {})
+    kept = jq.bump()
+    check("打断时保留排队里的句子", kept == 3, str(kept))
+    got = []
+    while True:
+        item = jq.take(timeout=0.05)
+        if item is None:
+            break
+        got.append(item[1])
+    check("排队里的句子顺序不变", got == ["第一句", "第二句", "第三句"], str(got))
+    check("打断后 generation 递增", jq.gen == 1, str(jq.gen))
+
+
+def test_job_queue_stale_job_not_dropped():
+    """被打断前的旧任务重新盖上 generation, worker 才不会当成过期任务丢掉"""
+    jq = poc.JobQueue()
+    jq.put("排队中的", {})
+    jq.bump()                       # 打断: generation 变了
+    item = jq.take(timeout=0.05)
+    check("打断后取到的任务 generation 是新的", item[0] == jq.gen,
+          f"{item[0]} vs {jq.gen}")
+
+
+def test_job_queue_replay_first():
+    """被打断的那些句单独存一份, 等用户说完再优先播(不丢句子)"""
+    jq = poc.JobQueue()
+    jq.put("排队的", {})
+    jq.requeue("被打断的", {})
+    jq.requeue("也被打断的", {})
+    check("重播队列里有 2 句", jq.pending_replay() == 2, str(jq.pending_replay()))
+    first = jq.take_replay()
+    check("先取到的是先被打断那句", first[1] == "被打断的", str(first[1]))
+    second = jq.take_replay()
+    check("再取到的是第二句", second[1] == "也被打断的", str(second[1]))
+    check("重播取完了", jq.take_replay() is None)
+    normal = jq.take(timeout=0.05)
+    check("普通队列的句子还在", normal[1] == "排队的", str(normal[1]))
+
+
+def test_job_queue_clear():
+    """退出时要能把队列清空"""
+    jq = poc.JobQueue()
+    jq.put("一句", {})
+    jq.requeue("重播", {})
+    jq.clear()
+    check("清空后取不到任务", jq.take(timeout=0.05) is None)
+    check("清空后重播队列也是空的", jq.pending_replay() == 0)
+
+
+def test_mt_empty_translation_retried():
+    """模型返回空译文时要重试, 不能静默把句子丢掉"""
+    calls = []
+
+    class FakeTr(poc.LlamaTranslator):
+        def __init__(self, outs):
+            super().__init__(base_url="http://x", timeout=5, mode="completion")
+            self.outs = list(outs)
+
+        def _post(self, text):
+            calls.append(text)
+            return self.outs.pop(0) if self.outs else ""
+
+    tr = FakeTr(["", "", "Is this really about English?"])
+    out = tr.translate("真的这里讲的是英语吗")
+    check("空译文会重试", len(calls) == 3, str(len(calls)))
+    check("重试后拿到正常译文",
+          out == "Is this really about English?", repr(out))
+
+    tr2 = FakeTr(["", "", ""])
+    try:
+        tr2.translate("还是空的")
+        check("一直空要报错而不是静默跳过", False, "没抛异常")
+    except RuntimeError as e:
+        check("一直空要报错而不是静默跳过", "空" in str(e) or "合格" in str(e), str(e))
+
+
+def test_mt_chinese_echo_retried():
+    """模型把中文原样抄回来(没翻)也算失败, 要重试"""
+    calls = []
+
+    class FakeTr(poc.LlamaTranslator):
+        def __init__(self):
+            super().__init__(base_url="http://x", timeout=5, mode="completion")
+
+        def _post(self, text):
+            calls.append(text)
+            return "真的这里讲的是英语吗" if len(calls) == 1 else "Really, is it about English?"
+
+    tr = FakeTr()
+    out = tr.translate("真的这里讲的是英语吗")
+    check("原样返回中文算没翻出来, 会重试", len(calls) == 2, str(len(calls)))
+    check("重试后拿到英文译文", out == "Really, is it about English?", repr(out))
+
+
 def test_doctor_alert():
     """doctor: 提示音开着但文件不在得报错; 关着就没这回事"""
     sys.path.insert(0, os.path.join(ROOT, "vt"))
@@ -1067,6 +1166,12 @@ def main():
         test_args_to_cli,
         test_alert_config,
         test_doctor_alert,
+        test_job_queue_barge_in_keeps_pending,
+        test_job_queue_stale_job_not_dropped,
+        test_job_queue_replay_first,
+        test_job_queue_clear,
+        test_mt_empty_translation_retried,
+        test_mt_chinese_echo_retried,
         test_alert_sound,
         test_alert_before_english,
         test_dev_label_parse,
