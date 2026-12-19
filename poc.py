@@ -771,6 +771,36 @@ class JobQueue:
 
 
 # ---------------------------------------------------------------------- translate
+def cut_repetition(text, min_reps=3):
+    """砍掉模型"退化重复"的部分。
+
+    小模型有时会把同一句话反复输出(如 'Just be just be just be...', 实测某句中文会让
+    MiniCPM5 吐满 256 token 的重复), 播出去会连着念几十秒, 听着像卡住了。
+
+    只在"重复一直顶到句子结尾"时才砍 —— 这样 'very very good' 这种正常重复不会被误伤;
+    砍完保留到第一遍重复结束(前面有用的部分留着, 重复部分不要)。
+    """
+    s = (text or "").strip()
+    if not s:
+        return s
+    words = re.findall(r"[\w']+", s.lower())
+    n = len(words)
+    if n < min_reps * 2:
+        return s
+    for w in range(1, min(9, n // min_reps + 1)):
+        i = 0
+        while i + min_reps * w <= n:
+            blk = words[i:i + w]
+            if all(words[i + k * w:i + (k + 1) * w] == blk for k in range(1, min_reps)):
+                j = i + min_reps * w
+                while j + w <= n and words[j:j + w] == blk:
+                    j += w
+                if j == n:  # 重复一直顶到结尾 -> 是退化, 砍掉
+                    return " ".join(words[:i + w])
+            i += 1
+    return s
+
+
 class OpusTranslator:
     def __init__(self):
         import torch
@@ -847,6 +877,9 @@ class LlamaTranslator:
                 "max_tokens": self.max_tokens,
                 "prompt": self.PROMPT + text + "\nEnglish:",
                 "stop": self.STOP,
+                # 小模型容易"卡进复读"(同一句话一直重复, 实测能吐满 256 token),
+                # 加大重复惩罚能掐掉这种跑飞
+                "repeat_penalty": 1.15,
             }
         payload = {
             "model": "local",
@@ -911,6 +944,15 @@ class LlamaTranslator:
             return False
         return not re.search(r"[\u4e00-\u9fff]", out)
 
+    @staticmethod
+    def _cut_repeat(out):
+        """译文里有退化重复时截断(否则会连着念几十秒)."""
+        cut = cut_repetition(out)
+        if cut != (out or "").strip():
+            print(f"[MT  ] 译文有重复, 已截断: {cut!r}")
+            return cut
+        return out
+
     def translate(self, text):
         text = " ".join(str(text).split()).strip()
         if not text:
@@ -947,6 +989,7 @@ class LlamaTranslator:
                     time.sleep(1.0 + attempt)
                     continue
                 raise err
+            out = self._cut_repeat(out)
             if self._ok_translation(out):
                 return out
             # 模型这次没给出合格的译文: 常见于它先输出 "\n\n" 正好撞上停止词 "\n\n"
@@ -962,6 +1005,7 @@ class LlamaTranslator:
                 out = self._post_chat(text)
             except Exception:
                 out = ""
+            out = self._cut_repeat(out)
             if self._ok_translation(out):
                 print("[MT  ] completion 失败, 已用 chat 模式兜底")
                 return out
@@ -1546,6 +1590,8 @@ def run_live(args):
                         continue
                     if interrupt.is_set() or stop_flag.is_set() or job_gen != cur_gen:
                         continue
+                    # 先把要播的英文打出来(播之前就能看到, 不用等 TTS 播完才知道念的什么)
+                    print(f"         -> EN: {en}")
                     t0 = time.perf_counter()
                     playing.set()
                     samples, sr, t_first, n_chunks = tts.synth(
@@ -1576,7 +1622,6 @@ def run_live(args):
                     e2e = None
                     if t_first and meta.get("t_speech_end") and not forced:
                         e2e = (t_first - meta["t_speech_end"]) * 1000
-                    print(f"         -> EN: {en}")
                     tok = (getattr(tr, "last_usage", {}) or {}).get("completion_tokens")
                     mt_txt = f"MT {t_mt * 1000:.0f}ms" + (f"({tok}tok)" if tok else "")
                     line = (f"         -> 排队 {q_ms:.0f}ms | {mt_txt} | "

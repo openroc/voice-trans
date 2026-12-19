@@ -523,6 +523,35 @@ def test_mt_chinese_echo_retried():
     check("重试后拿到英文译文", out == "Really, is it about English?", repr(out))
 
 
+def test_cut_repetition():
+    """模型复读(runaway)时要截断, 否则会连着念几十秒"""
+    out = poc.cut_repetition("Just be " * 60)
+    check("复读会被截断", out == "just be", repr(out))
+    out = poc.cut_repetition("just be, ... just be, ... just be, ... just be,")
+    check("带标点的复读也会被截断", out == "just be", repr(out))
+    out = poc.cut_repetition("The first kind is called for and ALWAYS, and ALWAYS, and ALWAYS")
+    check("正常前缀保留, 复读部分砍掉",
+          out == "the first kind is called for and always", repr(out))
+    for good in ("very very good", "No, no, no, I really do not want to go there",
+                 "Well, this is written very clearly."):
+        check("正常句子不动: %r" % good[:24], poc.cut_repetition(good) == good,
+              repr(poc.cut_repetition(good)))
+
+
+def test_mt_repetition_truncated():
+    """译文复读时要截断再拿去播"""
+    class FakeTr(poc.LlamaTranslator):
+        def __init__(self):
+            super().__init__(base_url="http://x", timeout=5, mode="completion")
+
+        def _post(self, text):
+            return "Just be " * 60
+
+    tr = FakeTr()
+    out = tr.translate("就是就别强强")
+    check("复读的译文被截短", len(out) < 30 and out.lower().startswith("just be"), repr(out))
+
+
 def test_doctor_alert():
     """doctor: 提示音开着但文件不在得报错; 关着就没这回事"""
     sys.path.insert(0, os.path.join(ROOT, "vt"))
@@ -1172,6 +1201,8 @@ def main():
         test_job_queue_clear,
         test_mt_empty_translation_retried,
         test_mt_chinese_echo_retried,
+        test_cut_repetition,
+        test_mt_repetition_truncated,
         test_alert_sound,
         test_alert_before_english,
         test_dev_label_parse,
