@@ -61,6 +61,7 @@ DEFAULTS = {
     },
     "run": {
         "latency_csv": "",
+        "log_file": "",
     },
 }
 
@@ -185,6 +186,7 @@ def build_args(cfg, overrides=None):
         mt_thinking=bool(m["thinking"]),
         mt_mode=m["mode"],
         latency_csv=(cfg["run"]["latency_csv"] or None),
+        log_file=(resolve_path(cfg["run"].get("log_file")) or None),
         tts_model_dir=t["model_dir"],
         asr_backend=a["backend"],
         firered_model=fr["model"],
@@ -236,6 +238,8 @@ def args_to_cli(ns):
             argv += ["--mt-thinking"]
     if ns.latency_csv:
         argv += ["--latency-csv", str(ns.latency_csv)]
+    if getattr(ns, "log_file", None):
+        argv += ["--log-file", str(ns.log_file)]
     argv += ["--tts-model-dir", ns.tts_model_dir]
     argv += ["--asr-backend", ns.asr_backend]
     if ns.asr_backend == "firered":

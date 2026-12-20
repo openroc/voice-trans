@@ -424,6 +424,23 @@ def test_args_to_cli():
     check("ASR=firered 时也传 endpoint 参数", "--endpoint-silence" in argv, str(argv))
 
 
+def test_log_file_config():
+    """日志落盘是可选的: 不配不传, 配了传绝对路径(相对路径按仓库根解析)"""
+    sys.path.insert(0, os.path.join(ROOT, "vt"))
+    from vt import config as vc
+    cfg, _ = vc.load_config(os.path.join(tempfile.gettempdir(), "no_such_config.toml"))
+    argv = vc.args_to_cli(vc.build_args(cfg))
+    check("不配 log_file 时不传 --log-file", "--log-file" not in argv, str(argv))
+    cfg["run"]["log_file"] = "logs/vt.log"
+    ns = vc.build_args(cfg)
+    argv = vc.args_to_cli(ns)
+    idx = argv.index("--log-file") if "--log-file" in argv else -1
+    check("配了 log_file 时传 --log-file", idx >= 0, str(argv))
+    check("log_file 相对路径解析成绝对路径",
+          idx >= 0 and os.path.isabs(argv[idx + 1]) and argv[idx + 1].endswith("vt.log"),
+          str(argv))
+
+
 def test_job_queue_barge_in_keeps_pending():
     """打断(barge-in)不能把排队没播的句子弄丢, 也不能作废它们"""
     jq = poc.JobQueue()
@@ -1216,6 +1233,7 @@ def main():
         test_make_asr_passes_rule1,
         test_config_roundtrip,
         test_args_to_cli,
+        test_log_file_config,
         test_alert_config,
         test_doctor_alert,
         test_job_queue_barge_in_keeps_pending,

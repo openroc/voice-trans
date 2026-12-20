@@ -286,6 +286,9 @@ class App:
         r = self._row(p, r, "延时 CSV(空=不写)", self._var("run.latency_csv", self.cfg["run"]["latency_csv"]))
         ttk.Button(p, text="…", width=3,
                    command=lambda: self._pick_file("run.latency_csv", save=True)).grid(row=r - 1, column=2)
+        r = self._row(p, r, "日志文件(空=不写)", self._var("run.log_file", self.cfg["run"].get("log_file", "")))
+        ttk.Button(p, text="…", width=3,
+                   command=lambda: self._pick_file("run.log_file", save=True)).grid(row=r - 1, column=2)
         ttk.Label(p, text="设备可下拉选, 也能手填编号; 系统默认 = 留给系统决定; "
                           "虚拟麦克风选 CABLE Input", style="hint.TLabel").grid(
             row=r, column=0, columnspan=2, sticky="w")
@@ -349,6 +352,7 @@ class App:
         cfg["audio"]["alert_delay"] = self._get_num("audio.alert_delay", 1.0)
         cfg["tts"]["model_dir"] = (self._get("tts.model_dir") or "").strip()
         cfg["run"]["latency_csv"] = (self._get("run.latency_csv") or "").strip()
+        cfg["run"]["log_file"] = (self._get("run.log_file") or "").strip()
         return cfg
 
     def _load_into_form(self):
@@ -396,6 +400,7 @@ class App:
         setv("audio.alert_delay", c["audio"]["alert_delay"])
         setv("tts.model_dir", c["tts"]["model_dir"])
         setv("run.latency_csv", c["run"]["latency_csv"])
+        setv("run.log_file", c["run"].get("log_file", ""))
 
     # ------------------------------------------------------------------ 动作
     def _pick_file(self, key, save=False):

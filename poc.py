@@ -1824,6 +1824,47 @@ def run_live(args):
                 pass
 
 
+class _TeeStdout:
+    """把 print 同时写到原 stdout(给 GUI 日志泵)和日志文件(落盘)."""
+
+    def __init__(self, stream, fh):
+        self._stream = stream
+        self._fh = fh
+
+    def write(self, s):
+        self._stream.write(s)
+        self._fh.write(s)
+        self._fh.flush()  # 实时落盘, 崩了也能看到最后几行
+        return len(s)
+
+    def flush(self):
+        self._stream.flush()
+        self._fh.flush()
+
+    def __getattr__(self, name):
+        # isatty/fileno/encoding 等交给原 stdout, 免得下游库读不到
+        return getattr(self._stream, name)
+
+
+def open_log_file(path):
+    """有路径就把 sys.stdout 包成 tee(追加写), 返回文件对象供关闭; 空路径返回 None."""
+    if not path:
+        return None
+    path = os.path.abspath(path)
+    parent = os.path.dirname(path)
+    if parent:
+        try:
+            os.makedirs(parent, exist_ok=True)
+        except OSError:
+            pass
+    fh = open(path, "a", encoding="utf-8", errors="replace", buffering=1)
+    fh.write("\n" + "=" * 60 + "\n")
+    fh.write(f"启动 {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
+    fh.flush()
+    sys.stdout = _TeeStdout(sys.stdout, fh)
+    return fh
+
+
 def check(args):
     print("[1/3] ASR ...", end="", flush=True)
     asr = make_asr(args)
@@ -1867,6 +1908,8 @@ def main():
                     help="llama 翻译用的接口: completion(裸补全, 默认, 不会把中文问句当指令回答) / chat(OpenAI 兼容接口)")
     ap.add_argument("--latency-csv", default=None,
                     help="把每句的分段延时写成 CSV(端点->文本/排队/MT/TTS首包/端到端)")
+    ap.add_argument("--log-file", default=None,
+                    help="把运行日志(中/英/打断/计时等)同时写到文件(追加写, 空=不写)")
     ap.add_argument("--tts-model-dir", default=DEFAULT_TTS_DIR, help="Piper VITS 模型目录(可换男声模型目录)")
     ap.add_argument("--alert-wav", default=None,
                     help="播英文语音之前先放的提示音(wav 路径); 不给就不放")
@@ -1890,16 +1933,21 @@ def main():
     ap.add_argument("--check", action="store_true")
     args = ap.parse_args()
 
-    if args.list_devices:
-        print(sd.query_devices())
-        return
-    if args.check:
-        check(args)
-        return
-    if args.file:
-        run_file(args)
-        return
-    run_live(args)
+    log_fh = open_log_file(getattr(args, "log_file", None))
+    try:
+        if args.list_devices:
+            print(sd.query_devices())
+            return
+        if args.check:
+            check(args)
+            return
+        if args.file:
+            run_file(args)
+            return
+        run_live(args)
+    finally:
+        if log_fh is not None:
+            log_fh.close()
 
 
 if __name__ == "__main__":

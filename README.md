@@ -146,6 +146,7 @@ Invoke-WebRequest -Uri https://hf-mirror.com/csukuangfj/vad/resolve/main/silero_
 - `--mt-backend llama`、`--llama-url <addr>`：换用本地 llama.cpp 翻译（GPU），见「GPU 翻译方案」。
 - `--mt-mode completion|chat`、`--mt-max-tokens N`、`--mt-thinking`：翻译接口 / 译文长度上限 / 是否保留模型思考模式。
 - `--latency-csv <path>`：把每句的分段延时写成 CSV，见「分环节延时评估」。
+- `--log-file <path>`：把运行日志（`中:` / `英:` / `[打断]` / `↳` 计时等）同时写进文件，**追加写**，每次启动加一段 `====` 分隔，方便回看说过什么、翻错了什么。不填就不落盘（界面/终端照常显示）。配置里是 `run.log_file`（相对路径按仓库根目录解析，如 `logs/vt.log`）。
 
 ## ASR 后端
 
