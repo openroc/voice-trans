@@ -784,7 +784,9 @@ def test_gui_smoke():
     try:
         sys.path.insert(0, os.path.join(ROOT, "vt"))
         from vt import gui
-        app = gui.App(root, with_tray=False)
+        # 用临时配置文件: 别把测试里的值写进用户自己的 config.toml
+        app = gui.App(root, config_path=os.path.join(tempfile.mkdtemp(), "config.toml"),
+                      with_tray=False)
         app.vars["asr.backend"].set("sherpa")
         app.vars["audio.mic"].set("12")
         cfg = app.collect()
@@ -1128,7 +1130,8 @@ def test_tray():
 
         # 界面层: 关窗口 = 收进托盘, 托盘"打开界面"能恢复
         from vt import gui
-        app = gui.App(root)
+        # 用临时配置文件: 退出时会写配置, 别把测试的值写进用户自己的 config.toml
+        app = gui.App(root, config_path=os.path.join(tempfile.mkdtemp(), "config.toml"))
         if app.tray is None:
             print("skip  托盘: App 没建起托盘")
             return
@@ -1147,6 +1150,16 @@ def test_tray():
             pass
 
 
+def _clip_get(root, tries=10):
+    """读剪贴板; 剪贴板被别人占着就读不到, 多试几次."""
+    for _ in range(tries):
+        try:
+            return root.clipboard_get()
+        except Exception:
+            time.sleep(0.05)
+    return None
+
+
 def test_gui_pairs_table():
     """中英对照列表: 事件进来能配上中英, 点英文那行能复制到剪贴板"""
     try:
@@ -1162,7 +1175,8 @@ def test_gui_pairs_table():
     try:
         sys.path.insert(0, os.path.join(ROOT, "vt"))
         from vt import gui
-        app = gui.App(root, with_tray=False)
+        app = gui.App(root, config_path=os.path.join(tempfile.mkdtemp(), "config.toml"),
+                      with_tray=False)
         root.update()
 
         check("中英对照列表建好了", app.pairs is not None)
@@ -1205,7 +1219,7 @@ def test_gui_pairs_table():
                 ev.widget = app.pairs
                 app._on_pairs_click(ev)
                 root.update()
-                got = root.clipboard_get()
+                got = _clip_get(root)
                 # 补播把这行更新成了 "Hello again", 所以复制到的是最新的那句
                 check("点英文把英文复制到剪贴板", got == "Hello again", repr(got))
 
@@ -1223,8 +1237,8 @@ def test_gui_pairs_table():
                 ev2.widget = app.pairs
                 app._on_pairs_click(ev2)
                 root.update()
-                check("点中文不复制", root.clipboard_get() == "Hello again",
-                      repr(root.clipboard_get()))
+                check("点中文不复制", _clip_get(root) == "Hello again",
+                      repr(_clip_get(root)))
 
         # 超长英文要折行显示, 折出来的第二行也得能点能复制
         long_en = ("The weather is really nice today, so let's go out for a walk and "
@@ -1245,8 +1259,8 @@ def test_gui_pairs_table():
             ev3.widget = app.pairs
             app._on_pairs_click(ev3)
             root.update()
-            check("折行后点第二行也能复制", root.clipboard_get() == long_en,
-                  repr(root.clipboard_get()[:40]))
+            check("折行后点第二行也能复制", _clip_get(root) == long_en,
+                  repr((_clip_get(root) or "")[:40]))
     finally:
         try:
             root.destroy()
@@ -1280,6 +1294,63 @@ def test_gui_event_file():
           "测试中文" in open(path, "r", encoding="utf-8").read(), "")
 
 
+def test_gui_window_state():
+    """退出时记下窗体大小和左右分隔线位置, 下次启动恢复"""
+    try:
+        import tkinter as tk
+    except ImportError:
+        print("skip  窗口状态: 没装 tkinter")
+        return
+    try:
+        root = tk.Tk()
+    except Exception as e:
+        print(f"skip  窗口状态: 建不了窗口({e})")
+        return
+    cfg_path = os.path.join(tempfile.gettempdir(), "vt_test_window_state.toml")
+    try:
+        os.remove(cfg_path)
+    except OSError:
+        pass
+    try:
+        sys.path.insert(0, os.path.join(ROOT, "vt"))
+        from vt import gui
+        app = gui.App(root, config_path=cfg_path, with_tray=False)
+        root.geometry("1150x680+30+40")
+        root.update()
+        app.body.sashpos(0, 400)
+        root.update()
+        app._save_window_state()
+        geo = app.cfg["ui"]["geometry"]
+        check("退出前把窗体大小存进配置了", geo.startswith("1150x680"), geo)
+        check("退出前把分隔线位置存进配置了",
+              app.cfg["ui"]["sash"] == 400, str(app.cfg["ui"]["sash"]))
+        root.destroy()
+
+        # 重新开一个: 应该按上次的大小和分隔线位置来
+        root2 = tk.Tk()
+        app2 = gui.App(root2, config_path=cfg_path, with_tray=False)
+        want = app2.cfg["ui"]["sash"]
+        t0 = time.time()
+        while time.time() - t0 < 2 and app2.body.sashpos(0) != want:
+            root2.update()
+            time.sleep(0.05)
+        root2.update()
+        sw, sh = root2.winfo_screenwidth(), root2.winfo_screenheight()
+        w, h = (int(x) for x in app2.cfg["ui"]["geometry"].split("+")[0].split("x"))
+        exp_w = max(900, min(w, sw - 80))
+        exp_h = max(560, min(h, sh - 100))
+        check("下次启动恢复了窗体大小",
+              root2.geometry().startswith(f"{exp_w}x{exp_h}"), root2.geometry())
+        check("下次启动恢复了分隔线位置", app2.body.sashpos(0) == want,
+              f"{app2.body.sashpos(0)} vs {want}")
+        root2.destroy()
+    finally:
+        try:
+            root.destroy()
+        except Exception:
+            pass
+
+
 def test_quit_button():
     """界面工具栏: 有「退出」「查看日志」「清空日志」; 点「退出」能干净关掉窗口
 
@@ -1298,7 +1369,9 @@ def test_quit_button():
         return
     sys.path.insert(0, os.path.join(ROOT, "vt"))
     from vt import gui
-    app = gui.App(root, with_tray=False)
+    # 用临时配置文件: 点「退出」会写配置(记窗体大小), 别写进用户自己的 config.toml
+    app = gui.App(root, config_path=os.path.join(tempfile.mkdtemp(), "config.toml"),
+                  with_tray=False)
     root.update()
 
     buttons = {}
@@ -1400,6 +1473,7 @@ def main():
         test_gui_autosave,
         test_gui_pairs_table,
         test_gui_event_file,
+        test_gui_window_state,
         test_no_console_window,
         test_icon_asset,
         test_quit_button,      # 会销毁 Tk root, 放最后

@@ -8,6 +8,7 @@
 """
 import ctypes
 import sys
+import time
 from ctypes import wintypes
 
 CF_UNICODETEXT = 13
@@ -32,7 +33,12 @@ def _win32_copy(text):
     kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
     kernel32.GlobalUnlock.restype = wintypes.BOOL
 
-    if not user32.OpenClipboard(None):
+    # 剪贴板经常被别人短暂占着(别的程序正在复制), 抢不到就重试几次
+    for i in range(6):
+        if user32.OpenClipboard(None):
+            break
+        time.sleep(0.05)
+    else:
         return False
     try:
         user32.EmptyClipboard()

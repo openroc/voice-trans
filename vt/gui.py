@@ -87,6 +87,7 @@ class App:
 
         self._build()
         self._load_into_form()
+        self._restore_window_state()      # 上次退出时的窗体大小/分隔线位置
         self.refresh_devices(quiet=True)   # 自动填好设备下拉框(失败就静默)
         self._watch_vars()                 # 界面改了自动存盘
         self._setup_tray()
@@ -103,6 +104,73 @@ class App:
         root.protocol("WM_DELETE_WINDOW", self.on_close)
         root.after(100, self._tray_poll)   # 心跳: 让 Tk 醒着泵托盘消息
         root.after(120, self._pump)        # 把子进程输出刷到日志框
+
+    # ------------------------------------------------------------------ 窗体状态
+    def _restore_window_state(self):
+        """按上次退出时记下的东西恢复界面: 窗体大小/位置 + 左右分隔线位置。"""
+        ui = self.cfg.get("ui") or {}
+        geo = (ui.get("geometry") or "").strip()
+        if geo:
+            self._apply_geometry(geo)
+        sash = ui.get("sash") or 0
+        if sash:
+            # 分隔线的位置要等窗口布局完(知道多宽)才有意义
+            self.root.after_idle(self._restore_sash, sash)
+
+    def _apply_geometry(self, geo):
+        """套用上次的窗体大小; 位置跑到屏幕外了就只留大小, 免得窗口开在看不见的地方。"""
+        m = re.match(r"^(\d+)x(\d+)(?:([+-])(\d+)([+-])(\d+))?$", geo)
+        if not m:
+            return
+        sw = self.root.winfo_screenwidth()
+        sh = self.root.winfo_screenheight()
+        w = max(900, min(int(m.group(1)), sw - 80))
+        h = max(560, min(int(m.group(2)), sh - 100))
+        if m.group(3):
+            x, y = int(m.group(4)), int(m.group(6))
+            if 0 <= x <= sw - 120 and 0 <= y <= sh - 120:
+                self.root.geometry(f"{w}x{h}+{x}+{y}")
+                return
+        self.root.geometry(f"{w}x{h}")
+
+    def _restore_sash(self, sash, tries=0):
+        """分隔线的位置要等窗口布局完(知道面板多宽)才能放, 否则会被布局覆盖。"""
+        try:
+            width = self.body.winfo_width()
+        except tk.TclError:
+            return
+        if width <= 1:
+            if tries < 20:               # 还没布局好, 过一会儿再来
+                self.root.after(80, self._restore_sash, sash, tries + 1)
+            return
+        pos = max(120, min(int(sash), max(200, width - 120)))
+        try:
+            self.body.sashpos(0, pos)
+            ok = abs(int(self.body.sashpos(0)) - pos) <= 2
+        except tk.TclError:
+            ok = False
+        if not ok and tries < 20:        # 布局又把它拉回去了, 再试一次
+            self.root.after(80, self._restore_sash, sash, tries + 1)
+
+    def _save_window_state(self):
+        """退出前把窗体大小/位置和分隔线位置存进配置(下次启动恢复)。"""
+        try:
+            geo = self.root.geometry()
+        except tk.TclError:
+            geo = ""
+        try:
+            sash = int(self.body.sashpos(0))
+        except Exception:
+            sash = 0
+        cfg = self.collect()
+        ui = cfg.setdefault("ui", {})
+        ui["geometry"] = geo
+        ui["sash"] = sash
+        try:
+            cfgmod.save_config(cfg, self.config_path)
+            self.cfg = cfg
+        except OSError as e:
+            self._log(f"保存窗口大小失败: {e}", "err")
 
     # ------------------------------------------------------------------ 界面
     def _build(self):
@@ -134,6 +202,7 @@ class App:
 
         body = ttk.PanedWindow(outer, orient="horizontal")
         body.pack(fill="both", expand=True, pady=(8, 0))
+        self.body = body          # 退出时记分隔线位置, 下次启动恢复
 
         left = ttk.Frame(body, padding=(0, 0, 8, 0))
         right = ttk.Frame(body)
@@ -787,6 +856,10 @@ class App:
         finally:
             self._quitting = True
             self._cleanup_event_file()
+            try:
+                self._save_window_state()   # 记下窗体大小和分隔线位置
+            except Exception as e:
+                self._log(f"保存窗口大小失败: {e}", "err")
             try:
                 self.root.destroy()
             except Exception:
