@@ -117,8 +117,12 @@ class App:
         geo = (ui.get("geometry") or "").strip()
         if geo:
             self._apply_geometry(geo)
-        sash = ui.get("sash") or 0
-        if sash:
+        sash = ui.get("sash", -1)
+        try:
+            sash = int(sash)
+        except (TypeError, ValueError):
+            sash = -1
+        if sash >= 0:
             # 分隔线的位置要等窗口布局完(知道多宽)才有意义
             self.root.after_idle(self._restore_sash, sash)
 
@@ -151,7 +155,8 @@ class App:
             if tries < 20:               # 还没布局好, 过一会儿再来
                 self.root.after(80, self._restore_sash, sash, tries + 1)
             return
-        pos = max(120, min(int(sash), max(200, width - 120)))
+        # 0 是"分隔线拉到最左边"(真实位置), 不能给它抬到 120, 不然就等于没记住
+        pos = max(0, min(int(sash), max(0, width - 1)))
         try:
             self.body.sashpos(0, pos)
             ok = abs(int(self.body.sashpos(0)) - pos) <= 2
@@ -169,7 +174,7 @@ class App:
         try:
             sash = int(self.body.sashpos(0))
         except Exception:
-            sash = 0
+            sash = -1              # 面板都没了: 当作"没记过"
         cfg = self.collect()
         ui = cfg.setdefault("ui", {})
         ui["geometry"] = geo

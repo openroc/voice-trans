@@ -1435,6 +1435,29 @@ def test_gui_window_state():
         check("下次启动恢复了分隔线位置", app2.body.sashpos(0) == want,
               f"{app2.body.sashpos(0)} vs {want}")
         root2.destroy()
+
+        # 分隔线拉到最左边(位置 0)也要记住: 0 是真实位置, 不能当成"没记过"
+        root3 = tk.Tk()
+        app3 = gui.App(root3, config_path=cfg_path, with_tray=False)
+        root3.geometry("1150x680+30+40")
+        root3.update()
+        app3.body.sashpos(0, 0)
+        root3.update()
+        app3._save_window_state()
+        check("拉到最左边时存的是 0", app3.cfg["ui"]["sash"] == 0,
+              str(app3.cfg["ui"]["sash"]))
+        root3.destroy()
+
+        root4 = tk.Tk()
+        app4 = gui.App(root4, config_path=cfg_path, with_tray=False)
+        t0 = time.time()
+        while time.time() - t0 < 2 and app4.body.sashpos(0) != 0:
+            root4.update()
+            time.sleep(0.05)
+        root4.update()
+        check("下次启动恢复了最左边的分隔线", app4.body.sashpos(0) == 0,
+              str(app4.body.sashpos(0)))
+        root4.destroy()
     finally:
         try:
             root.destroy()
