@@ -45,6 +45,62 @@ FRAME_SIZE = SAMPLE_RATE * FRAME_MS // 1000
 LIVE_STOP = None
 
 
+# ------------------------------------------------------------------- GUI 事件通道
+# 界面要把"这句中文"和"这句英文"配成一对, 光看日志文本配不准:
+# 抢话补播会让同一句中文出现两次英文, 空译文又会少一条英文, FIFO 一定会错位。
+# 所以这里另开一条结构化通道: 一行一个 JSON, 写进 --event-file 指定的文件。
+# 事件文件跟人看的日志(stdout/日志文件)完全分开, 机器可读的行不该混进人看的日志。
+_EVENT_FH = None
+_EVENT_LOCK = threading.Lock()
+
+
+def open_event_file(path):
+    """打开 GUI 事件文件(可选); 返回文件对象, 没给路径返回 None."""
+    global _EVENT_FH
+    if not path:
+        return None
+    path = os.path.abspath(path)
+    parent = os.path.dirname(path)
+    if parent:
+        try:
+            os.makedirs(parent, exist_ok=True)
+        except OSError:
+            pass
+    try:
+        fh = open(path, "a", encoding="utf-8", buffering=1)
+    except OSError as e:
+        print(f"[!!] 事件文件打不开({e}), 界面列表不会有内容")
+        return None
+    with _EVENT_LOCK:
+        _EVENT_FH = fh
+    return fh
+
+
+def close_event_file(fh):
+    """关掉事件文件."""
+    global _EVENT_FH
+    with _EVENT_LOCK:      # 持锁关闭: 别让 worker 线程正写到一半被关掉
+        _EVENT_FH = None
+        if fh is not None:
+            try:
+                fh.close()
+            except (OSError, ValueError):
+                pass
+
+
+def emit_event(obj):
+    """发一条结构化事件(给界面用); 没开事件文件就什么都不做."""
+    with _EVENT_LOCK:
+        fh = _EVENT_FH
+        if fh is None:
+            return
+        try:
+            fh.write(json.dumps(obj, ensure_ascii=False) + "\n")
+            fh.flush()
+        except (OSError, ValueError):
+            pass
+
+
 # --------------------------------------------------------------------------- ASR
 def _sherpa_endpoint_rules(silence, rule1_floor=2.4):
     """sherpa 的两条端点规则.
@@ -1534,6 +1590,8 @@ def run_live(args):
     global LIVE_STOP
     LIVE_STOP = stop_flag
     _start_stop_file_watcher(stop_flag)
+    # 界面事件通道(可选): 每句一个 id, 中文和英文按 id 配对
+    evt_fh = open_event_file(getattr(args, "event_file", None))
     try:
         asr = make_asr(args)
         if stop_flag.is_set():
@@ -1562,6 +1620,8 @@ def run_live(args):
         jobs = JobQueue()
         playing = threading.Event()
         rec = LatencyRecorder(getattr(args, "latency_csv", None))
+        # 界面用的结构化事件通道(可选): 每句一个 id, 中文和英文按 id 配对
+        seq = 0
 
         def on_audio(indata, frames, time_info, status):
             audio_q.put(indata[:, 0].copy())
@@ -1605,6 +1665,8 @@ def run_live(args):
                     if not en:
                         # 翻译是空的: 说出来(不然用户只看到"没反应", 以为卡住了)
                         print(f"[!!] 翻译为空, 跳过: {zh}")
+                        # 界面这行也标一下, 别让人以为还在等
+                        emit_event({"t": "en", "id": meta.get("_id"), "en": "", "err": "翻译为空"})
                         continue
                     if interrupt.is_set() or stop_flag.is_set() or job_gen != cur_gen:
                         # 翻译期间被打断/过期: 放回队首等停口后再处理
@@ -1614,6 +1676,8 @@ def run_live(args):
                     # 先把要播的英文打出来(播之前就能看到, 不用等 TTS 播完才知道念的什么)
                     prefix = "英(补播)" if meta.get("_restores") else "英"
                     print(f"  {prefix}: {en}")
+                    # 界面按 id 把这句英文挂到对应的中文行上(补播是同一个 id, 覆盖更新)
+                    emit_event({"t": "en", "id": meta.get("_id"), "en": en})
                     t0 = time.perf_counter()
                     playing.set()
                     samples, sr, t_first, n_chunks = tts.synth(
@@ -1788,9 +1852,14 @@ def run_live(args):
                         meta["t_endpoint"] = meta.get("t_endpoint", t_end)
                         if not meta.get("t_speech_end"):
                             meta["t_speech_end"] = t_voice_end
+                        # 这句的编号: 跟着 meta 走队列(补播时还是同一个 id),
+                        # 界面靠它把中文和英文对上
+                        seq += 1
+                        meta["_id"] = seq
                         forced_tag = " [强制切句]" if meta.get("forced") else ""
                         print()
                         print(f"  中: {zh}{forced_tag}")
+                        emit_event({"t": "zh", "id": seq, "zh": zh})
                         t_speech_start = None
                         t_voice_end = None
                         jobs.put(zh, meta)
@@ -1812,6 +1881,7 @@ def run_live(args):
                 print("\nbye")
     finally:
         # init 失败(如 MT/TTS/音频设备)也要释放已启动的 ASR server
+        close_event_file(evt_fh)
         try:
             if rec is not None:
                 rec.close()
@@ -1910,6 +1980,9 @@ def main():
                     help="把每句的分段延时写成 CSV(端点->文本/排队/MT/TTS首包/端到端)")
     ap.add_argument("--log-file", default=None,
                     help="把运行日志(中/英/打断/计时等)同时写到文件(追加写, 空=不写)")
+    ap.add_argument("--event-file", default=None,
+                    help="把界面用的结构化事件写成 JSONL(每行一个 JSON)到这个文件; "
+                         "界面靠它把中文和英文配对, 不要手工用")
     ap.add_argument("--tts-model-dir", default=DEFAULT_TTS_DIR, help="Piper VITS 模型目录(可换男声模型目录)")
     ap.add_argument("--alert-wav", default=None,
                     help="播英文语音之前先放的提示音(wav 路径); 不给就不放")
