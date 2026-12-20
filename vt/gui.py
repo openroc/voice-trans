@@ -7,6 +7,7 @@
   所以先温和停, 几秒不退再 terminate/kill 兜底。
 - 配置(设备/后端/参数)落盘到 config.toml, 下次打开沿用上次。
 """
+import json
 import os
 import queue
 import re
@@ -19,6 +20,7 @@ import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
+from . import clipboard as clipmod
 from . import config as cfgmod
 from . import doctor as doc
 
@@ -70,7 +72,17 @@ class App:
         self._quitting = False
         self.tray = None
         self.log_q = queue.Queue()
-        self.log_lines = []
+        self.log_hist = []          # 全部日志行 [(文本, 标签)], 窗口关掉也不丢
+        self.log_flushed = 0        # 已经刷进日志窗口的行数
+        self.log = None             # 日志窗口里的 Text(窗口没开时是 None)
+        self.log_win = None         # 日志窗口(Toplevel)
+        self.pairs = None           # 中英对照 Treeview
+        self._pair_rows = {}        # poc 的句子 id -> Treeview 行 iid
+        self._pair_epoch = 0        # 第几轮运行(多轮的行 id 要不撞)
+        self.event_path = None      # 子进程写事件的文件
+        self._evt_pos = 0           # 事件文件读到哪了
+        self._evt_buf = b""         # 半行(等下一段读完)
+        self._hint_job = None       # 提示文字的复位定时器
 
         self._build()
         self._load_into_form()
@@ -112,10 +124,11 @@ class App:
         ttk.Separator(bar, orient="vertical").pack(side="left", fill="y", padx=10)
         ttk.Button(bar, text="保存配置", command=self.save_config).pack(side="left", padx=2)
         ttk.Button(bar, text="重新加载", command=self.reload_config).pack(side="left", padx=2)
-        # 右侧一组: 清空日志(日志面板就在这下面) | 退出
+        # 右侧一组: 清空日志 | 退出
         # 关窗口只是收进托盘, 想真退出点「退出」
         ttk.Button(bar, text="退出", command=self.quit).pack(side="right", padx=2)
         ttk.Separator(bar, orient="vertical").pack(side="right", fill="y", padx=10)
+        ttk.Button(bar, text="查看日志", command=self.show_log_window).pack(side="right", padx=2)
         ttk.Button(bar, text="清空日志", command=self.clear_log).pack(side="right", padx=2)
 
         body = ttk.PanedWindow(outer, orient="horizontal")
@@ -138,17 +151,27 @@ class App:
         self._build_mt_tab()
         self._build_audio_tab()
 
-        ttk.Label(right, text="日志").pack(anchor="w")
-        logf = ttk.Frame(right)
-        logf.pack(fill="both", expand=True)
-        self.log = tk.Text(logf, wrap="none", height=20, font=("Consolas", 9))
-        sb = ttk.Scrollbar(logf, orient="vertical", command=self.log.yview)
-        self.log.configure(yscrollcommand=sb.set)
+        # 右侧: 中英对照表(点英文单元格 = 复制到剪贴板)
+        head = ttk.Frame(right)
+        head.pack(fill="x")
+        ttk.Label(head, text="中英对照").pack(side="left")
+        self.hint_var = tk.StringVar(value="点英文单元格即可复制")
+        self.hint_label = ttk.Label(head, textvariable=self.hint_var, style="hint.TLabel")
+        self.hint_label.pack(side="right")
+        treef = ttk.Frame(right)
+        treef.pack(fill="both", expand=True)
+        self.pairs = ttk.Treeview(treef, columns=("zh", "en"), show="headings",
+                                  selectmode="browse")
+        self.pairs.heading("zh", text="中文")
+        self.pairs.heading("en", text="英文")
+        self.pairs.column("zh", width=220, minwidth=120, stretch=True)
+        self.pairs.column("en", width=320, minwidth=160, stretch=True)
+        sb = ttk.Scrollbar(treef, orient="vertical", command=self.pairs.yview)
+        self.pairs.configure(yscrollcommand=sb.set)
         sb.pack(side="right", fill="y")
-        self.log.pack(side="left", fill="both", expand=True)
-        self.log.tag_config("err", foreground="#cf222e")
-        self.log.tag_config("warn", foreground="#9a6700")
-        self.log.tag_config("dim", foreground="#57606a")
+        self.pairs.pack(side="left", fill="both", expand=True)
+        self.pairs.bind("<Button-1>", self._on_pairs_click)
+        self.pairs.tag_configure("err", foreground="#cf222e")
 
     def _var(self, key, default):
         v = tk.StringVar(value=str(default))
@@ -560,6 +583,19 @@ class App:
         except OSError:
             pass
         env["VT_STOP_FILE"] = self.stop_file
+        # 事件文件: poc.py 把"这句中文/这句英文"写成 JSONL, 界面按 id 配对
+        self.event_path = os.path.join(tempfile.gettempdir(),
+                                       f"vt_events_{os.getpid()}_{int(time.time())}.jsonl")
+        try:
+            if os.path.exists(self.event_path):
+                os.remove(self.event_path)
+        except OSError:
+            pass
+        self._evt_pos = 0
+        self._evt_buf = b""
+        self._pair_epoch += 1
+        self._pair_rows = {}
+        argv += ["--event-file", self.event_path]
         self._ready = False
         self._log("启动: " + " ".join(argv))
         try:
@@ -646,6 +682,12 @@ class App:
         """关窗口: 有托盘就收进托盘(继续跑), 没有就真退出。"""
         if self.tray is not None and not self._quitting:
             self.root.withdraw()
+            # 日志窗口是独立的 Toplevel, 主窗口收起来时它不会跟着收
+            if self.log_win is not None:
+                try:
+                    self.log_win.withdraw()
+                except tk.TclError:
+                    pass
             self._log("已收进托盘(还在跑); 托盘右键可以退出", "warn")
             return
         self.quit()
@@ -686,6 +728,11 @@ class App:
         """从托盘把窗口叫回来, 而且要真的到最前面。"""
         self.root.deiconify()
         self.root.lift()
+        if self.log_win is not None:
+            try:
+                self.log_win.deiconify()
+            except tk.TclError:
+                pass
         try:
             self.root.update_idletasks()
         except Exception:
@@ -736,6 +783,7 @@ class App:
                         pass
         finally:
             self._quitting = True
+            self._cleanup_event_file()
             try:
                 self.root.destroy()
             except Exception:
@@ -747,28 +795,198 @@ class App:
         self.status_lamp.configure(foreground=color)
 
     def _log(self, text, tag=None):
-        self.log_lines.append((text, tag))
-        if len(self.log_lines) > 5000:
-            del self.log_lines[:1000]
+        self.log_hist.append((text, tag))
+        if len(self.log_hist) > 5000:
+            del self.log_hist[:1000]
+            self.log_flushed = max(0, self.log_flushed - 1000)
 
     def clear_log(self):
-        self.log_lines = []
-        # 日志框刷过之后是 disabled 的, 直接 delete 会抛 TclError(按钮等于没用)
+        self.log_hist = []
+        self.log_flushed = 0
+        if self.log is not None:
+            # 日志框刷过之后是 disabled 的, 直接 delete 会抛 TclError(按钮等于没用)
+            self.log.configure(state="normal")
+            self.log.delete("1.0", "end")
+            self.log.configure(state="disabled")
+
+    # ------------------------------------------------------------------ 日志窗口
+    def show_log_window(self):
+        """打开(或叫醒)日志窗口; 关掉再开, 之前的内容还在。"""
+        if self.log_win is not None:
+            try:
+                self.log_win.deiconify()
+                self.log_win.lift()
+                self.log_win.focus_force()
+                return
+            except tk.TclError:
+                self.log_win = None
+                self.log = None
+        win = tk.Toplevel(self.root)
+        win.title("vt 日志")
+        win.geometry("920x460")
+        # 摆到主窗口右边一点, 别整个盖住主窗口
+        try:
+            self.root.update_idletasks()
+            win.geometry(f"920x460+{self.root.winfo_x() + 60}+{self.root.winfo_y() + 80}")
+        except tk.TclError:
+            pass
+        f = ttk.Frame(win, padding=6)
+        f.pack(fill="both", expand=True)
+        text = tk.Text(f, wrap="none", font=("Consolas", 9))
+        sb = ttk.Scrollbar(f, orient="vertical", command=text.yview)
+        text.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        text.pack(side="left", fill="both", expand=True)
+        text.tag_config("err", foreground="#cf222e")
+        text.tag_config("warn", foreground="#9a6700")
+        text.tag_config("dim", foreground="#57606a")
+        win.protocol("WM_DELETE_WINDOW", self._close_log_window)
+        self.log_win = win
+        self.log = text
+        self.log_flushed = 0
+        self._flush_log()      # 把历史补上(窗口之前关着的时候也有内容)
+
+    def _close_log_window(self):
+        if self.log_win is not None:
+            try:
+                self.log_win.destroy()
+            except tk.TclError:
+                pass
+        self.log_win = None
+        self.log = None
+
+    def _flush_log(self):
+        if self.log is None:
+            return
+        if self.log_flushed >= len(self.log_hist):
+            return
         self.log.configure(state="normal")
-        self.log.delete("1.0", "end")
+        for text, tag in self.log_hist[self.log_flushed:]:
+            if text:
+                self.log.insert("end", text + "\n", tag or ())
+        self.log_flushed = len(self.log_hist)
+        self.log.see("end")
         self.log.configure(state="disabled")
 
+    # ------------------------------------------------------------------ 中英对照
+    def _on_pairs_click(self, event):
+        """点英文单元格 = 把那句英文复制到系统剪贴板。"""
+        if self.pairs.identify_region(event.x, event.y) != "cell":
+            return
+        col = self._pair_column_at(event.x)
+        if col != "en":
+            return
+        iid = self.pairs.identify_row(event.y)
+        if not iid:
+            return
+        text = self.pairs.set(iid, "en")
+        if not text:
+            return
+        if clipmod.copy_to_clipboard(text, self.root):
+            self._flash_hint("已复制: " + text[:40])
+        else:
+            self._flash_hint("复制失败", err=True)
+
+    def _pair_column_at(self, x):
+        """x 落在哪一列(列名); 点不到就返回 None。"""
+        col = self.pairs.identify_column(x)     # 形如 "#2"(按显示顺序编号)
+        if not col:
+            return None
+        try:
+            idx = int(str(col).lstrip("#")) - 1
+        except ValueError:
+            return None
+        cols = list(self.pairs.cget("columns"))
+        if 0 <= idx < len(cols):
+            return cols[idx]
+        return None
+
+    def _flash_hint(self, text, err=False):
+        self.hint_var.set(text)
+        color = "#cf222e" if err else "#1a7f37"
+        self.hint_label.configure(foreground=color)
+        if self._hint_job is not None:
+            try:
+                self.root.after_cancel(self._hint_job)
+            except Exception:
+                pass
+        self._hint_job = self.root.after(2500, self._reset_hint)
+
+    def _reset_hint(self):
+        self._hint_job = None
+        self.hint_var.set("点英文单元格即可复制")
+        self.hint_label.configure(foreground="#57606a")
+
+    # ------------------------------------------------------------------ 事件通道
+    def _drain_events(self):
+        """读子进程写的事件文件(一行一个 JSON), 把中英配对到表里。"""
+        if not self.event_path:
+            return
+        try:
+            with open(self.event_path, "rb") as f:
+                f.seek(self._evt_pos)
+                data = f.read()
+                self._evt_pos = f.tell()
+        except OSError:
+            return
+        if not data:
+            return
+        self._evt_buf += data
+        while b"\n" in self._evt_buf:
+            line, self._evt_buf = self._evt_buf.split(b"\n", 1)
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line.decode("utf-8", "replace"))
+            except ValueError:
+                continue
+            self._on_event(obj)
+
+    def _on_event(self, obj):
+        kind = obj.get("t")
+        uid = obj.get("id")
+        if uid is None:
+            return
+        if kind == "zh":
+            iid = self._pair_row(uid)
+            zh = obj.get("zh", "")
+            if not self.pairs.exists(iid):
+                self.pairs.insert("", "end", iid=iid, values=(zh, ""))
+            else:
+                self.pairs.set(iid, "zh", zh)
+            self.pairs.see(iid)
+        elif kind == "en":
+            iid = self._pair_row(uid)
+            en = obj.get("en", "")
+            err = obj.get("err")
+            if not self.pairs.exists(iid):
+                self.pairs.insert("", "end", iid=iid, values=("", en))
+            else:
+                self.pairs.set(iid, "en", en)
+            if err:
+                # 翻译为空: 英文列写明原因, 整行标红
+                self.pairs.set(iid, "en", err)
+                self.pairs.item(iid, tags=("err",))
+            self.pairs.see(iid)
+
+    def _pair_row(self, uid):
+        """句子的 id -> 表格行 iid(多轮运行不撞号)。"""
+        iid = self._pair_rows.get(uid)
+        if iid is None:
+            iid = f"r{self._pair_epoch}_{uid}"
+            self._pair_rows[uid] = iid
+        return iid
+
     def _pump(self):
-        """把子进程输出刷到日志框(定时调用)."""
+        """把子进程输出刷到日志框(定时调用)。"""
         if self._quitting:
             return
-        changed = False
         while True:
             try:
                 item = self.log_q.get_nowait()
             except queue.Empty:
                 break
-            changed = True
             if item is None:
                 code = self.proc.poll() if self.proc else None
                 self._set_status("空闲", "gray")
@@ -785,21 +1003,26 @@ class App:
             elif "warn" in low or "warning" in low:
                 tag = "warn"
             self._log(item, tag)
-        if changed or self.log_lines:
-            # 光有子进程输出才刷是不够的: 启动时那几行(配置路径/Python/托盘就绪)
-            # 会一直挂着刷不出来, 日志框看着是空的
-            self._flush_log()
+        # 光有子进程输出才刷是不够的: 启动时那几行(配置路径/Python/托盘就绪)
+        # 会一直挂着刷不出来, 日志框看着是空的
+        self._flush_log()
+        try:
+            self._drain_events()
+        except Exception:
+            pass
+        # 子进程退了(它的 stdout 收到 EOF), 事件文件这时候才没人写了, 可以收掉
+        if self.proc is None:
+            self._cleanup_event_file()
         self.root.after(120, self._pump)
 
-    def _flush_log(self):
-        self.log.configure(state="normal")
-        for text, tag in self.log_lines:
-            if not text:
-                continue
-            self.log.insert("end", text + "\n", tag or ())
-        self.log_lines = []
-        self.log.see("end")
-        self.log.configure(state="disabled")
+    def _cleanup_event_file(self):
+        if not self.event_path:
+            return
+        try:
+            os.remove(self.event_path)
+        except OSError:
+            pass
+        self.event_path = None
 
 
 def main():

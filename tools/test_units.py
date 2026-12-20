@@ -791,7 +791,7 @@ def test_gui_smoke():
         check("GUI 变量能收回配置",
               cfg["asr"]["backend"] == "sherpa" and cfg["audio"]["mic"] == 12,
               str((cfg["asr"]["backend"], cfg["audio"]["mic"])))
-        check("GUI 起来后有日志输出", len(app.log_lines) > 0)
+        check("GUI 起来后有日志输出", len(app.log_hist) > 0)
         # 设备下拉框: 选了带名字的显示串, 收回来的还得是编号
         app.vars["audio.out_device"].set("56 — Voicemeeter Input (VB-Audio)")
         check("设备显示串能收回编号",
@@ -1147,8 +1147,114 @@ def test_tray():
             pass
 
 
+def test_gui_pairs_table():
+    """中英对照表: 事件进来能配成一行, 点英文单元格能复制到剪贴板"""
+    try:
+        import tkinter as tk
+    except ImportError:
+        print("skip  中英对照: 没装 tkinter")
+        return
+    try:
+        root = tk.Tk()
+    except Exception as e:
+        print(f"skip  中英对照: 建不了窗口({e})")
+        return
+    try:
+        sys.path.insert(0, os.path.join(ROOT, "vt"))
+        from vt import gui
+        app = gui.App(root, with_tray=False)
+        root.update()
+
+        check("中英对照表建好了", app.pairs is not None)
+        app._on_event({"t": "zh", "id": 1, "zh": "你好"})
+        app._on_event({"t": "en", "id": 1, "en": "Hello"})
+        root.update()
+        kids = app.pairs.get_children("")
+        check("中文事件建了一行", len(kids) == 1, str(kids))
+        iid = kids[0] if kids else None
+        check("中文列填对了", iid and app.pairs.set(iid, "zh") == "你好",
+              str(app.pairs.set(iid, "zh") if iid else None))
+        check("英文列填对了", iid and app.pairs.set(iid, "en") == "Hello",
+              str(app.pairs.set(iid, "en") if iid else None))
+
+        # 同一 id 再来一条英文 = 补播, 应该覆盖同一行而不是加新行
+        app._on_event({"t": "en", "id": 1, "en": "Hello again"})
+        root.update()
+        check("补播更新同一行", len(app.pairs.get_children("")) == 1,
+              str(app.pairs.get_children("")))
+
+        # 翻译为空: 英文列写原因, 行标红
+        app._on_event({"t": "zh", "id": 2, "zh": "第二句"})
+        app._on_event({"t": "en", "id": 2, "en": "", "err": "翻译为空"})
+        root.update()
+        iid2 = app.pairs.get_children("")[1]
+        check("翻译为空时英文列写明原因",
+              app.pairs.set(iid2, "en") == "翻译为空", app.pairs.set(iid2, "en"))
+
+        # 点英文单元格 = 复制到剪贴板
+        bbox = app.pairs.bbox(iid, "en")
+        check("英文单元格有位置信息", bool(bbox), str(bbox))
+        if bbox:
+            x, y, w, h = bbox
+            class Ev:
+                pass
+            ev = Ev()
+            ev.x, ev.y = x + w // 2, y + h // 2
+            ev.widget = app.pairs
+            app._on_pairs_click(ev)
+            root.update()
+            got = root.clipboard_get()
+            # 补播把这行更新成了 "Hello again", 所以复制到的是最新的那句
+            check("点英文单元格把英文复制到剪贴板", got == "Hello again", repr(got))
+
+        # 点中文单元格不该复制
+        bbox2 = app.pairs.bbox(iid, "zh")
+        if bbox2:
+            x, y, w, h = bbox2
+            class Ev2:
+                pass
+            ev2 = Ev2()
+            ev2.x, ev2.y = x + w // 2, y + h // 2
+            ev2.widget = app.pairs
+            app._on_pairs_click(ev2)
+            root.update()
+            check("点中文单元格不复制", root.clipboard_get() == "Hello again",
+                  repr(root.clipboard_get()))
+    finally:
+        try:
+            root.destroy()
+        except Exception:
+            pass
+
+
+def test_gui_event_file():
+    """事件文件: poc 写 JSONL, 界面按 id 读出来配对"""
+    tmpdir = tempfile.mkdtemp()
+    path = os.path.join(tmpdir, "events.jsonl")
+    fh = poc.open_event_file(path)
+    check("事件文件能打开", fh is not None)
+    poc.emit_event({"t": "zh", "id": 7, "zh": "测试中文"})
+    poc.emit_event({"t": "en", "id": 7, "en": "Test English"})
+    poc.close_event_file(fh)
+    with open(path, "r", encoding="utf-8") as f:
+        lines = [json.loads(ln) for ln in f if ln.strip()]
+    check("事件文件里每行一个 JSON", len(lines) == 2, str(lines))
+    check("中文事件内容对", lines[0] == {"t": "zh", "id": 7, "zh": "测试中文"}, str(lines[0]))
+    check("英文事件内容对", lines[1] == {"t": "en", "id": 7, "en": "Test English"}, str(lines[1]))
+
+    # 没开事件文件时 emit_event 不能炸
+    poc.emit_event({"t": "zh", "id": 8, "zh": "不该写出去"})
+    with open(path, "r", encoding="utf-8") as f:
+        n = len([ln for ln in f if ln.strip()])
+    check("关了事件文件就不再写", n == 2, str(n))
+
+    # 中文字段能正常写(ensure_ascii=False 时是原文)
+    check("事件里的中文是原文",
+          "测试中文" in open(path, "r", encoding="utf-8").read(), "")
+
+
 def test_quit_button():
-    """界面工具栏: 有「退出」和「清空日志」; 点「退出」能干净关掉窗口
+    """界面工具栏: 有「退出」「查看日志」「清空日志」; 点「退出」能干净关掉窗口
 
     注意: 这个用例会销毁 Tk root, 所以必须排在最后。
     """
@@ -1179,24 +1285,37 @@ def test_quit_button():
     walk(root)
     check("界面工具栏有「退出」按钮", "退出" in buttons)
     check("界面工具栏有「清空日志」按钮(不在日志面板下面了)", "清空日志" in buttons)
+    check("界面工具栏有「查看日志」按钮", "查看日志" in buttons)
 
-    # 日志面板下面不该再挂按钮
+    # 右侧面板(中英对照)下面不该再挂按钮
     body = root.winfo_children()[0].winfo_children()[1]
     right = body.winfo_children()[1]
-    check("日志面板下面没有多余按钮",
+    check("右侧面板下面没有多余按钮",
           not any(isinstance(c, ttk.Button) for c in right.winfo_children()),
           str([c.winfo_class() for c in right.winfo_children()]))
 
+    # 日志窗口没开的时候 app.log 是空的, 点了「查看日志」才有
+    check("日志窗口没开时没有日志控件", app.log is None)
+    if "查看日志" in buttons:
+        buttons["查看日志"].invoke()
+        root.update()
+        check("点「查看日志」能开出日志窗口", app.log is not None)
+        check("日志窗口是独立窗口", app.log_win is not None
+              and app.log_win is not root)
+
     # 日志泵得在跑(否则日志框永远空的, 也判断不出"就绪")
     t0 = time.time()
-    while time.time() - t0 < 1.5 and not app.log.get("1.0", "end").strip():
+    while time.time() - t0 < 1.5 and not (app.log and app.log.get("1.0", "end").strip()):
         root.update()
         time.sleep(0.05)
-    check("日志框里有内容(日志泵在工作)", bool(app.log.get("1.0", "end").strip()))
+    check("日志框里有内容(日志泵在工作)",
+          bool(app.log and app.log.get("1.0", "end").strip()))
 
     if "清空日志" in buttons:
         buttons["清空日志"].invoke()
-        check("「清空日志」能清空日志框", not app.log.get("1.0", "end").strip())
+        check("「清空日志」能清空日志框",
+              not (app.log and app.log.get("1.0", "end").strip()))
+        check("「清空日志」也清了历史缓冲", len(app.log_hist) == 0, str(len(app.log_hist)))
 
     if "退出" not in buttons:
         root.destroy()
@@ -1252,6 +1371,8 @@ def main():
         test_gui_smoke,
         test_gui_alert_controls,
         test_gui_autosave,
+        test_gui_pairs_table,
+        test_gui_event_file,
         test_no_console_window,
         test_icon_asset,
         test_quit_button,      # 会销毁 Tk root, 放最后
