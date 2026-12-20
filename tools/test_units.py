@@ -1148,7 +1148,7 @@ def test_tray():
 
 
 def test_gui_pairs_table():
-    """中英对照表: 事件进来能配成一行, 点英文单元格能复制到剪贴板"""
+    """中英对照列表: 事件进来能配上中英, 点英文那行能复制到剪贴板"""
     try:
         import tkinter as tk
     except ImportError:
@@ -1165,61 +1165,88 @@ def test_gui_pairs_table():
         app = gui.App(root, with_tray=False)
         root.update()
 
-        check("中英对照表建好了", app.pairs is not None)
+        check("中英对照列表建好了", app.pairs is not None)
         app._on_event({"t": "zh", "id": 1, "zh": "你好"})
         app._on_event({"t": "en", "id": 1, "en": "Hello"})
         root.update()
-        kids = app.pairs.get_children("")
-        check("中文事件建了一行", len(kids) == 1, str(kids))
-        iid = kids[0] if kids else None
-        check("中文列填对了", iid and app.pairs.set(iid, "zh") == "你好",
-              str(app.pairs.set(iid, "zh") if iid else None))
-        check("英文列填对了", iid and app.pairs.set(iid, "en") == "Hello",
-              str(app.pairs.set(iid, "en") if iid else None))
+        txt = app.pairs.get("1.0", "end")
+        check("中文显示出来了", "你好" in txt, repr(txt))
+        check("英文显示出来了", "Hello" in txt, repr(txt))
+        check("英文没到时先占位", "翻译中…" not in txt, repr(txt))
 
-        # 同一 id 再来一条英文 = 补播, 应该覆盖同一行而不是加新行
+        # 同一 id 再来一条英文 = 补播, 应该覆盖原来那行而不是再加一行
         app._on_event({"t": "en", "id": 1, "en": "Hello again"})
         root.update()
-        check("补播更新同一行", len(app.pairs.get_children("")) == 1,
-              str(app.pairs.get_children("")))
+        txt = app.pairs.get("1.0", "end")
+        check("补播覆盖同一行", txt.count("Hello again") == 1 and "Hello\n" not in txt,
+              repr(txt))
 
-        # 翻译为空: 英文列写原因, 行标红
+        # 翻译为空: 英文那行写明原因
         app._on_event({"t": "zh", "id": 2, "zh": "第二句"})
         app._on_event({"t": "en", "id": 2, "en": "", "err": "翻译为空"})
         root.update()
-        iid2 = app.pairs.get_children("")[1]
-        check("翻译为空时英文列写明原因",
-              app.pairs.set(iid2, "en") == "翻译为空", app.pairs.set(iid2, "en"))
+        txt = app.pairs.get("1.0", "end")
+        check("翻译为空时写明原因", "翻译为空" in txt, repr(txt))
 
-        # 点英文单元格 = 复制到剪贴板
-        bbox = app.pairs.bbox(iid, "en")
-        check("英文单元格有位置信息", bool(bbox), str(bbox))
-        if bbox:
-            x, y, w, h = bbox
-            class Ev:
-                pass
-            ev = Ev()
-            ev.x, ev.y = x + w // 2, y + h // 2
-            ev.widget = app.pairs
-            app._on_pairs_click(ev)
-            root.update()
-            got = root.clipboard_get()
-            # 补播把这行更新成了 "Hello again", 所以复制到的是最新的那句
-            check("点英文单元格把英文复制到剪贴板", got == "Hello again", repr(got))
+        # 点英文那行 = 复制到剪贴板
+        tag1 = app._pair_tag.get(1)
+        rng = app.pairs.tag_ranges(tag1) if tag1 else ()
+        check("英文行有 tag 范围", bool(rng), str(rng))
+        if rng:
+            bbox = app.pairs.bbox(rng[0])
+            check("英文行有位置信息", bool(bbox), str(bbox))
+            if bbox:
+                x, y, w, h = bbox
 
-        # 点中文单元格不该复制
-        bbox2 = app.pairs.bbox(iid, "zh")
-        if bbox2:
-            x, y, w, h = bbox2
-            class Ev2:
+                class Ev:
+                    pass
+                ev = Ev()
+                ev.x, ev.y = x + 2, y + h // 2
+                ev.widget = app.pairs
+                app._on_pairs_click(ev)
+                root.update()
+                got = root.clipboard_get()
+                # 补播把这行更新成了 "Hello again", 所以复制到的是最新的那句
+                check("点英文把英文复制到剪贴板", got == "Hello again", repr(got))
+
+        # 点中文那行不该复制
+        zh_rng = app.pairs.tag_ranges("zh")
+        if zh_rng:
+            bbox2 = app.pairs.bbox(zh_rng[0])
+            if bbox2:
+                x, y, w, h = bbox2
+
+                class Ev2:
+                    pass
+                ev2 = Ev2()
+                ev2.x, ev2.y = x + 2, y + h // 2
+                ev2.widget = app.pairs
+                app._on_pairs_click(ev2)
+                root.update()
+                check("点中文不复制", root.clipboard_get() == "Hello again",
+                      repr(root.clipboard_get()))
+
+        # 超长英文要折行显示, 折出来的第二行也得能点能复制
+        long_en = ("The weather is really nice today, so let's go out for a walk and "
+                   "enjoy the sunshine together with some of our friends and their families.")
+        app._on_event({"t": "zh", "id": 3, "zh": "今天天气不错"})
+        app._on_event({"t": "en", "id": 3, "en": long_en})
+        root.update()
+        rng3 = app.pairs.tag_ranges(app._pair_tag[3])
+        first = app.pairs.bbox(rng3[0]) if rng3 else None
+        last = app.pairs.bbox(str(rng3[1]) + "-1c") if rng3 else None
+        check("超长英文会折行(首尾不在同一显示行)",
+              bool(first and last) and last[1] > first[1], f"{first} {last}")
+        if first and last:
+            class Ev3:
                 pass
-            ev2 = Ev2()
-            ev2.x, ev2.y = x + w // 2, y + h // 2
-            ev2.widget = app.pairs
-            app._on_pairs_click(ev2)
+            ev3 = Ev3()
+            ev3.x, ev3.y = last[0] + 5, last[1] + last[3] // 2
+            ev3.widget = app.pairs
+            app._on_pairs_click(ev3)
             root.update()
-            check("点中文单元格不复制", root.clipboard_get() == "Hello again",
-                  repr(root.clipboard_get()))
+            check("折行后点第二行也能复制", root.clipboard_get() == long_en,
+                  repr(root.clipboard_get()[:40]))
     finally:
         try:
             root.destroy()

@@ -76,9 +76,10 @@ class App:
         self.log_flushed = 0        # 已经刷进日志窗口的行数
         self.log = None             # 日志窗口里的 Text(窗口没开时是 None)
         self.log_win = None         # 日志窗口(Toplevel)
-        self.pairs = None           # 中英对照 Treeview
-        self._pair_rows = {}        # poc 的句子 id -> Treeview 行 iid
-        self._pair_epoch = 0        # 第几轮运行(多轮的行 id 要不撞)
+        self.pairs = None             # 中英对照(Text, 自己按宽度折行)
+        self._pair_en = {}           # poc 的句子 id -> 英文文本(复制用)
+        self._pair_tag = {}          # poc 的句子 id -> 英文行的 tag 名
+        self._pair_epoch = 0         # 第几轮运行(多轮的行 id 要不撞)
         self.event_path = None      # 子进程写事件的文件
         self._evt_pos = 0           # 事件文件读到哪了
         self._evt_buf = b""         # 半行(等下一段读完)
@@ -151,27 +152,28 @@ class App:
         self._build_mt_tab()
         self._build_audio_tab()
 
-        # 右侧: 中英对照表(点英文单元格 = 复制到剪贴板)
+        # 右侧: 中英对照(点英文那行 = 复制到剪贴板)
         head = ttk.Frame(right)
         head.pack(fill="x")
         ttk.Label(head, text="中英对照").pack(side="left")
-        self.hint_var = tk.StringVar(value="点英文单元格即可复制")
+        self.hint_var = tk.StringVar(value="点英文即可复制")
         self.hint_label = ttk.Label(head, textvariable=self.hint_var, style="hint.TLabel")
         self.hint_label.pack(side="right")
-        treef = ttk.Frame(right)
-        treef.pack(fill="both", expand=True)
-        self.pairs = ttk.Treeview(treef, columns=("zh", "en"), show="headings",
-                                  selectmode="browse")
-        self.pairs.heading("zh", text="中文")
-        self.pairs.heading("en", text="英文")
-        self.pairs.column("zh", width=220, minwidth=120, stretch=True)
-        self.pairs.column("en", width=320, minwidth=160, stretch=True)
-        sb = ttk.Scrollbar(treef, orient="vertical", command=self.pairs.yview)
+        listf = ttk.Frame(right)
+        listf.pack(fill="both", expand=True)
+        # 用 Text 不用 Treeview: Treeview 的行高是全局的, 一句长英文会把每一行
+        # 都撑高(而且没法给某一行单独换行), 折行显示做不了。Text 自己按宽度折。
+        self.pairs = tk.Text(listf, wrap="word", height=20,
+                              font=("Microsoft YaHei UI", 10),
+                              padx=6, pady=4, spacing3=2, state="disabled")
+        sb = ttk.Scrollbar(listf, orient="vertical", command=self.pairs.yview)
         self.pairs.configure(yscrollcommand=sb.set)
         sb.pack(side="right", fill="y")
         self.pairs.pack(side="left", fill="both", expand=True)
+        self.pairs.tag_config("zh", foreground="#1f2328", spacing1=6)
+        self.pairs.tag_config("en", foreground="#0969da", lmargin1=14)
+        self.pairs.tag_config("err", foreground="#cf222e")
         self.pairs.bind("<Button-1>", self._on_pairs_click)
-        self.pairs.tag_configure("err", foreground="#cf222e")
 
     def _var(self, key, default):
         v = tk.StringVar(value=str(default))
@@ -594,7 +596,8 @@ class App:
         self._evt_pos = 0
         self._evt_buf = b""
         self._pair_epoch += 1
-        self._pair_rows = {}
+        self._pair_en = {}
+        self._pair_tag = {}
         argv += ["--event-file", self.event_path]
         self._ready = False
         self._log("启动: " + " ".join(argv))
@@ -870,36 +873,87 @@ class App:
 
     # ------------------------------------------------------------------ 中英对照
     def _on_pairs_click(self, event):
-        """点英文单元格 = 把那句英文复制到系统剪贴板。"""
-        if self.pairs.identify_region(event.x, event.y) != "cell":
+        """点英文那行 = 把那句英文复制到系统剪贴板。"""
+        try:
+            index = self.pairs.index(f"@{event.x},{event.y}")
+        except Exception:
             return
-        col = self._pair_column_at(event.x)
-        if col != "en":
+        uid = self._pair_uid_at(index)
+        if uid is None:
+            # 点在行尾(最后一个字右边)时 index 落在文字之后, 往前一个字再找
+            try:
+                index = self.pairs.index(f"{index} - 1 chars")
+            except Exception:
+                return
+            uid = self._pair_uid_at(index)
+        if uid is None:
             return
-        iid = self.pairs.identify_row(event.y)
-        if not iid:
-            return
-        text = self.pairs.set(iid, "en")
+        text = self._pair_en.get(uid, "")
         if not text:
-            return
+            return              # 还没翻译出来(占位行), 不复制
         if clipmod.copy_to_clipboard(text, self.root):
             self._flash_hint("已复制: " + text[:40])
         else:
             self._flash_hint("复制失败", err=True)
 
-    def _pair_column_at(self, x):
-        """x 落在哪一列(列名); 点不到就返回 None。"""
-        col = self.pairs.identify_column(x)     # 形如 "#2"(按显示顺序编号)
-        if not col:
-            return None
-        try:
-            idx = int(str(col).lstrip("#")) - 1
-        except ValueError:
-            return None
-        cols = list(self.pairs.cget("columns"))
-        if 0 <= idx < len(cols):
-            return cols[idx]
+    def _pair_uid_at(self, index):
+        """这个位置属于哪一句(英文行的 tag 里带着句子 id)。"""
+        for name in self.pairs.tag_names(index):
+            if not name.startswith("x"):
+                continue
+            try:
+                return int(name.split("_", 1)[1])
+            except (IndexError, ValueError):
+                return None
         return None
+
+    def _pairs_write(self, fn):
+        """Text 平时是 disabled 的(不让用户乱改), 写之前先放开。"""
+        self.pairs.configure(state="normal")
+        try:
+            fn()
+        finally:
+            self.pairs.configure(state="disabled")
+
+    def _pairs_line(self, text, tags=()):
+        self.pairs.insert("end", text, tags)
+        self.pairs.insert("end", "\n")
+
+    def _pairs_add(self, uid, zh, en=""):
+        """新增一句: 中文一行 + 英文一行(英文没到先占位)。"""
+        if uid in self._pair_tag:
+            self._pairs_set_en(uid, en)
+            return
+        tag = f"x{self._pair_epoch}_{uid}"
+        self._pair_tag[uid] = tag
+        self._pair_en[uid] = en
+
+        def ins():
+            self._pairs_line("")                  # 条目之间空一行
+            self._pairs_line(zh or "", ("zh",))
+            self._pairs_line(en or "翻译中…", ("en", tag))
+        self._pairs_write(ins)
+        self.pairs.see("end")
+
+    def _pairs_set_en(self, uid, en, err=None):
+        """英文回填: 找到那一行原地替换(抢话补播是同一个 id, 覆盖同一行)。"""
+        tag = self._pair_tag.get(uid)
+        if tag is None:
+            self._pairs_add(uid, "", en)      # 没等到中文事件, 补一条
+            return
+        self._pair_en[uid] = en
+        text = err if err else en
+        tags = ("en", tag) if not err else ("en", tag, "err")
+        ranges = self.pairs.tag_ranges(tag)
+
+        def rep():
+            if ranges:
+                self.pairs.delete(ranges[0], ranges[1])
+                self.pairs.insert(ranges[0], text, tags)
+            else:
+                self._pairs_line(text, tags)
+        self._pairs_write(rep)
+        self.pairs.see("end")
 
     def _flash_hint(self, text, err=False):
         self.hint_var.set(text)
@@ -914,7 +968,7 @@ class App:
 
     def _reset_hint(self):
         self._hint_job = None
-        self.hint_var.set("点英文单元格即可复制")
+        self.hint_var.set("点英文即可复制")
         self.hint_label.configure(foreground="#57606a")
 
     # ------------------------------------------------------------------ 事件通道
@@ -949,34 +1003,9 @@ class App:
         if uid is None:
             return
         if kind == "zh":
-            iid = self._pair_row(uid)
-            zh = obj.get("zh", "")
-            if not self.pairs.exists(iid):
-                self.pairs.insert("", "end", iid=iid, values=(zh, ""))
-            else:
-                self.pairs.set(iid, "zh", zh)
-            self.pairs.see(iid)
+            self._pairs_add(uid, obj.get("zh", ""))
         elif kind == "en":
-            iid = self._pair_row(uid)
-            en = obj.get("en", "")
-            err = obj.get("err")
-            if not self.pairs.exists(iid):
-                self.pairs.insert("", "end", iid=iid, values=("", en))
-            else:
-                self.pairs.set(iid, "en", en)
-            if err:
-                # 翻译为空: 英文列写明原因, 整行标红
-                self.pairs.set(iid, "en", err)
-                self.pairs.item(iid, tags=("err",))
-            self.pairs.see(iid)
-
-    def _pair_row(self, uid):
-        """句子的 id -> 表格行 iid(多轮运行不撞号)。"""
-        iid = self._pair_rows.get(uid)
-        if iid is None:
-            iid = f"r{self._pair_epoch}_{uid}"
-            self._pair_rows[uid] = iid
-        return iid
+            self._pairs_set_en(uid, obj.get("en", ""), obj.get("err"))
 
     def _pump(self):
         """把子进程输出刷到日志框(定时调用)。"""
