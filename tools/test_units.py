@@ -1261,6 +1261,97 @@ def test_gui_pairs_table():
             root.update()
             check("折行后点第二行也能复制", _clip_get(root) == long_en,
                   repr((_clip_get(root) or "")[:40]))
+
+        # 跑完一轮再点「开始」: 上一轮的英文还得能点开复制
+        app._pair_epoch += 1
+        app._pair_tag = {}
+        app._pair_zh_tag = {}
+        root.update()
+        old_rng = app.pairs.tag_ranges(tag1) if tag1 else ()
+        if old_rng:
+            ob = app.pairs.bbox(old_rng[0])
+            if ob:
+                ox, oy, ow, oh = ob
+
+                class Ev4:
+                    pass
+                ev4 = Ev4()
+                ev4.x, ev4.y = ox + 2, oy + oh // 2
+                ev4.widget = app.pairs
+                app._on_pairs_click(ev4)
+                root.update()
+                check("重跑一轮后老的那行还能复制", _clip_get(root) == "Hello again",
+                      repr(_clip_get(root)))
+    finally:
+        try:
+            root.destroy()
+        except Exception:
+            pass
+
+
+def test_gui_bad_config():
+    """配置里写成坏值(勾选项写成 "")不能把界面搞崩"""
+    try:
+        import tkinter as tk
+    except ImportError:
+        print("skip  坏配置: 没装 tkinter")
+        return
+    try:
+        root = tk.Tk()
+    except Exception as e:
+        print(f"skip  坏配置: 建不了窗口({e})")
+        return
+    path = os.path.join(tempfile.mkdtemp(), "config.toml")
+    with open(path, "w", encoding="utf-8") as f:
+        f.write('[audio]\nbarge_in = ""\n[mt]\nthinking = ""\n')
+    try:
+        sys.path.insert(0, os.path.join(ROOT, "vt"))
+        from vt import gui
+        app = gui.App(root, config_path=path, with_tray=False)
+        root.update()
+        check("坏配置不会让界面崩", app is not None)
+        check("坏配置里的勾选项按关处理",
+              app.collect()["audio"]["barge_in"] is False
+              and app.collect()["mt"]["thinking"] is False,
+              str((app.collect()["audio"]["barge_in"], app.collect()["mt"]["thinking"])))
+    finally:
+        try:
+            root.destroy()
+        except Exception:
+            pass
+
+
+def test_gui_stop_keeps_ui_alive():
+    """停止时不能把界面卡死: 等子进程的那段时间里界面还得能刷新"""
+    try:
+        import tkinter as tk
+    except ImportError:
+        print("skip  停止不卡界面: 没装 tkinter")
+        return
+    try:
+        root = tk.Tk()
+    except Exception as e:
+        print(f"skip  停止不卡界面: 建不了窗口({e})")
+        return
+    try:
+        sys.path.insert(0, os.path.join(ROOT, "vt"))
+        from vt import gui
+        app = gui.App(root, config_path=os.path.join(tempfile.mkdtemp(), "config.toml"),
+                      with_tray=False)
+        ticks = []
+        root.after(100, lambda: ticks.append(1))
+
+        class FakeProc:
+            def __init__(self):
+                self.n = 0
+
+            def poll(self):
+                self.n += 1
+                return None if self.n < 10 else 0
+
+        app._wait_proc(FakeProc(), 3)
+        root.update()
+        check("等子进程的时候界面还在刷新", len(ticks) > 0, str(ticks))
     finally:
         try:
             root.destroy()
@@ -1474,6 +1565,8 @@ def main():
         test_gui_pairs_table,
         test_gui_event_file,
         test_gui_window_state,
+        test_gui_bad_config,
+        test_gui_stop_keeps_ui_alive,
         test_no_console_window,
         test_icon_asset,
         test_quit_button,      # 会销毁 Tk root, 放最后

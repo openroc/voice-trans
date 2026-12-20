@@ -70,6 +70,8 @@ class App:
         self._suspend = False        # 程序化改变量时不要触发自动保存
         self._autosave_job = None
         self._quitting = False
+        self._quit_started = False   # 退出流程已经在跑(别再来一遍)
+        self._stopping = False       # 停止流程已经在跑
         self.tray = None
         self.log_q = queue.Queue()
         self.log_hist = []          # 全部日志行 [(文本, 标签)], 窗口关掉也不丢
@@ -77,12 +79,15 @@ class App:
         self.log = None             # 日志窗口里的 Text(窗口没开时是 None)
         self.log_win = None         # 日志窗口(Toplevel)
         self.pairs = None             # 中英对照(Text, 自己按宽度折行)
-        self._pair_en = {}           # poc 的句子 id -> 英文文本(复制用)
+        # 按 tag 名存英文文本(复制用): tag 名带轮次, 上一轮的行也还能点开复制
+        self._pair_en = {}           # 英文行的 tag 名 -> 英文文本
         self._pair_tag = {}          # poc 的句子 id -> 英文行的 tag 名
+        self._pair_zh_tag = {}       # poc 的句子 id -> 中文行的 tag 名
         self._pair_epoch = 0         # 第几轮运行(多轮的行 id 要不撞)
         self.event_path = None      # 子进程写事件的文件
         self._evt_pos = 0           # 事件文件读到哪了
         self._evt_buf = b""         # 半行(等下一段读完)
+        self._evt_err_shown = False  # 事件读失败只报一次
         self._hint_job = None       # 提示文字的复位定时器
 
         self._build()
@@ -127,9 +132,12 @@ class App:
         w = max(900, min(int(m.group(1)), sw - 80))
         h = max(560, min(int(m.group(2)), sh - 100))
         if m.group(3):
-            x, y = int(m.group(4)), int(m.group(6))
-            if 0 <= x <= sw - 120 and 0 <= y <= sh - 120:
-                self.root.geometry(f"{w}x{h}+{x}+{y}")
+            # 负偏移(比如 "-50-60")要带符号还原
+            x = int(m.group(4)) * (-1 if m.group(3) == "-" else 1)
+            y = int(m.group(6)) * (-1 if m.group(5) == "-" else 1)
+            # 只要还有一大截在屏幕里就照旧放回原位
+            if x < sw - 120 and y < sh - 120 and x + w > 120 and y + h > 120:
+                self.root.geometry(f"{w}x{h}{x:+d}{y:+d}")
                 return
         self.root.geometry(f"{w}x{h}")
 
@@ -394,7 +402,12 @@ class App:
 
     def _get_bool(self, key):
         v = self.vars.get(key)
-        return bool(v.get()) if v is not None else False
+        if v is None:
+            return False
+        try:
+            return bool(v.get())
+        except tk.TclError:            # 值不是"是/否"(比如配置里写坏了)
+            return False
 
     def _get_num(self, key, default=None):
         s = (self._get(key) or "").strip()
@@ -464,6 +477,15 @@ class App:
             if v is not None:
                 v.set("" if value is None else str(value))
 
+        def setb(key, value):
+            # 勾选框只能收"是/否": 配置里写成 "" 之类的话会直接把界面搞崩
+            v = self.vars.get(key)
+            if v is not None:
+                try:
+                    v.set(bool(value))
+                except (tk.TclError, ValueError):
+                    v.set(False)
+
         setv("asr.backend", c["asr"]["backend"])
         setv("asr.endpoint_silence", c["asr"]["endpoint_silence"])
         setv("asr.endpoint_rule1", c["asr"]["endpoint_rule1"])
@@ -480,16 +502,16 @@ class App:
         setv("mt.mode", c["mt"]["mode"])
         setv("mt.llama_timeout", c["mt"]["llama_timeout"])
         setv("mt.max_tokens", c["mt"]["max_tokens"])
-        setv("mt.thinking", c["mt"]["thinking"])
+        setb("mt.thinking", c["mt"]["thinking"])
         setv("llama_server.exe", c["llama_server"]["exe"])
         setv("llama_server.model", c["llama_server"]["model"])
         setv("llama_server.port", c["llama_server"]["port"])
         setv("audio.mic", DEV_DEFAULT if c["audio"]["mic"] is None else c["audio"]["mic"])
         setv("audio.out_device",
              DEV_DEFAULT if c["audio"]["out_device"] is None else c["audio"]["out_device"])
-        setv("audio.barge_in", c["audio"]["barge_in"])
+        setb("audio.barge_in", c["audio"]["barge_in"])
         setv("audio.barge_rms", c["audio"]["barge_rms"])
-        setv("audio.alert_enabled", c["audio"]["alert_enabled"])
+        setb("audio.alert_enabled", c["audio"]["alert_enabled"])
         setv("audio.alert_wav", c["audio"]["alert_wav"])
         setv("audio.alert_delay", c["audio"]["alert_delay"])
         setv("tts.model_dir", c["tts"]["model_dir"])
@@ -665,8 +687,9 @@ class App:
         self._evt_pos = 0
         self._evt_buf = b""
         self._pair_epoch += 1
-        self._pair_en = {}
-        self._pair_tag = {}
+        self._pair_tag = {}          # 句子 id 重新从 1 开始
+        self._pair_zh_tag = {}
+        # _pair_en 不清: 上一轮的行还留在列表里, 得还能点开复制
         argv += ["--event-file", self.event_path]
         self._ready = False
         self._log("启动: " + " ".join(argv))
@@ -694,13 +717,35 @@ class App:
         finally:
             self.log_q.put(None)
 
+    def _wait_proc(self, proc, seconds):
+        """等子进程退出; 期间照样刷界面(不然窗口会僵住几十秒不能动)。"""
+        end = time.time() + seconds
+        while time.time() < end:
+            if proc.poll() is not None:
+                return True
+            try:
+                self.root.update()
+            except tk.TclError:
+                return proc.poll() is not None
+            time.sleep(0.05)
+        return proc.poll() is not None
+
     def stop(self):
-        if not self.proc or self.proc.poll() is not None:
-            self._set_status("空闲", "gray")
-            return
-        self._log("停止中 …", "warn")
+        if self._stopping:
+            return                      # 已经在停了, 别再来一遍
         proc = self.proc
         stop_file = self.stop_file
+        if not proc or proc.poll() is not None:
+            self._set_status("空闲", "gray")
+            if stop_file:
+                try:
+                    os.remove(stop_file)
+                except OSError:
+                    pass
+                self.stop_file = None
+            return
+        self._stopping = True
+        self._log("停止中 …", "warn")
         # 启动阶段(model/ASR 还在加载, 十几秒)停止要多等: poc.py 得先加载完
         # 才会去看停止信号, 之后才能走正常清理
         wait = 5 if self._ready else 25
@@ -714,35 +759,33 @@ class App:
                     self._log(f"写停止信号失败: {e}", "warn")
             if not self._ready:
                 self._log("还在初始化, 等它加载完再停(最多 %ds)" % wait, "warn")
-            for i in range(wait * 10):      # 等 wait 秒
-                if proc.poll() is not None:
-                    self._set_status("空闲", "gray")
-                    self._log(f"已退出 (code={proc.returncode})")
-                    return
-                time.sleep(0.1)
+            if self._wait_proc(proc, wait):
+                self._set_status("空闲", "gray")
+                self._log(f"已退出 (code={proc.returncode})")
+                return
             # 2) 兜底: CTRL_BREAK, 再不行 terminate / kill
             self._log(f"没在 {wait}s 内退出, 发 CTRL_BREAK", "warn")
             try:
                 proc.send_signal(signal.CTRL_BREAK_EVENT)
             except (OSError, ValueError):
                 pass
-            for _ in range(30):
-                if proc.poll() is not None:
-                    self._set_status("空闲", "gray")
-                    self._log(f"已退出 (code={proc.returncode})")
-                    return
-                time.sleep(0.1)
+            if self._wait_proc(proc, 3):
+                self._set_status("空闲", "gray")
+                self._log(f"已退出 (code={proc.returncode})")
+                return
             self._log("还是没退, 强制结束", "warn")
             try:
                 proc.terminate()
             except OSError:
                 pass
-            try:
-                proc.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                proc.kill()
+            if not self._wait_proc(proc, 3):
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
             self._set_status("空闲", "gray")
         finally:
+            self._stopping = False
             if stop_file:
                 try:
                     os.remove(stop_file)
@@ -831,6 +874,9 @@ class App:
         任何一步出错都还是要关掉窗口, 并且不能把子进程留在后台跑着。
         """
         running = self.proc is not None and self.proc.poll() is None
+        if self._quit_started:
+            return                      # 退出流程已经在跑, 别再来一遍
+        self._quit_started = True
         try:
             if running:
                 self._set_status("正在退出 …", LEVEL_COLOR[doc.WARN])
@@ -951,17 +997,17 @@ class App:
             index = self.pairs.index(f"@{event.x},{event.y}")
         except Exception:
             return
-        uid = self._pair_uid_at(index)
-        if uid is None:
+        tag = self._pair_tag_at(index)
+        if tag is None:
             # 点在行尾(最后一个字右边)时 index 落在文字之后, 往前一个字再找
             try:
                 index = self.pairs.index(f"{index} - 1 chars")
             except Exception:
                 return
-            uid = self._pair_uid_at(index)
-        if uid is None:
+            tag = self._pair_tag_at(index)
+        if tag is None:
             return
-        text = self._pair_en.get(uid, "")
+        text = self._pair_en.get(tag, "")
         if not text:
             return              # 还没翻译出来(占位行), 不复制
         if clipmod.copy_to_clipboard(text, self.root):
@@ -969,15 +1015,11 @@ class App:
         else:
             self._flash_hint("复制失败", err=True)
 
-    def _pair_uid_at(self, index):
-        """这个位置属于哪一句(英文行的 tag 里带着句子 id)。"""
+    def _pair_tag_at(self, index):
+        """这个位置属于哪一句(英文行的 tag 名里带着轮次和句子 id)。"""
         for name in self.pairs.tag_names(index):
-            if not name.startswith("x"):
-                continue
-            try:
-                return int(name.split("_", 1)[1])
-            except (IndexError, ValueError):
-                return None
+            if name.startswith("x") and "_" in name:
+                return name
         return None
 
     def _pairs_write(self, fn):
@@ -995,28 +1037,45 @@ class App:
     def _pairs_add(self, uid, zh, en=""):
         """新增一句: 中文一行 + 英文一行(英文没到先占位)。"""
         if uid in self._pair_tag:
-            self._pairs_set_en(uid, en)
+            # 已经有这条了(英文先到): 只补没补上的那部分, 别把已有的英文冲掉
+            if zh:
+                self._pairs_set_zh(uid, zh)
+            if en:
+                self._pairs_set_en(uid, en)
             return
-        tag = f"x{self._pair_epoch}_{uid}"
-        self._pair_tag[uid] = tag
-        self._pair_en[uid] = en
+        xtag = f"x{self._pair_epoch}_{uid}"
+        ztag = f"z{self._pair_epoch}_{uid}"
+        self._pair_tag[uid] = xtag
+        self._pair_zh_tag[uid] = ztag
+        self._pair_en[xtag] = en
 
         def ins():
             self._pairs_line("")                  # 条目之间空一行
-            self._pairs_line(zh or "", ("zh",))
-            self._pairs_line(en or "翻译中…", ("en", tag))
+            self._pairs_line(zh or "", ("zh", ztag))
+            self._pairs_line(en or "翻译中…", ("en", xtag))
         self._pairs_write(ins)
         self.pairs.see("end")
 
+    def _pairs_set_zh(self, uid, zh):
+        """中文回填(正常是中文先到, 这条是给"英文先到"兜底用的)。"""
+        ztag = self._pair_zh_tag.get(uid)
+        if ztag is None:
+            return
+        self._pairs_replace(ztag, zh, ("zh", ztag))
+
     def _pairs_set_en(self, uid, en, err=None):
         """英文回填: 找到那一行原地替换(抢话补播是同一个 id, 覆盖同一行)。"""
-        tag = self._pair_tag.get(uid)
-        if tag is None:
+        xtag = self._pair_tag.get(uid)
+        if xtag is None:
             self._pairs_add(uid, "", en)      # 没等到中文事件, 补一条
             return
-        self._pair_en[uid] = en
+        self._pair_en[xtag] = en
         text = err if err else en
-        tags = ("en", tag) if not err else ("en", tag, "err")
+        tags = ("en", xtag) if not err else ("en", xtag, "err")
+        self._pairs_replace(xtag, text, tags)
+
+    def _pairs_replace(self, tag, text, tags):
+        """把带这个 tag 的那段文字换掉(原地改, 不另起一行)。"""
         ranges = self.pairs.tag_ranges(tag)
 
         def rep():
@@ -1110,8 +1169,11 @@ class App:
         self._flush_log()
         try:
             self._drain_events()
-        except Exception:
-            pass
+        except Exception as e:
+            # 别把异常吞了(不然事件读不出来也没人知道); 只报第一次, 免得刷屏
+            if not self._evt_err_shown:
+                self._evt_err_shown = True
+                self._log(f"读事件文件出错: {e}", "err")
         # 子进程退了(它的 stdout 收到 EOF), 事件文件这时候才没人写了, 可以收掉
         if self.proc is None:
             self._cleanup_event_file()

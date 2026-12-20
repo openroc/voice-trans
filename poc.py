@@ -67,7 +67,8 @@ def open_event_file(path):
         except OSError:
             pass
     try:
-        fh = open(path, "a", encoding="utf-8", buffering=1)
+        # 用 "w" 不用 "a": 上一轮残留的内容不该被当成这一轮的句子读回去
+        fh = open(path, "w", encoding="utf-8", buffering=1)
     except OSError as e:
         print(f"[!!] 事件文件打不开({e}), 界面列表不会有内容")
         return None

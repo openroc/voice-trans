@@ -144,8 +144,18 @@ def save_config(cfg, path=CONFIG_PATH):
     text = "\n".join(_toml_dump(cfg)).strip() + "\n"
     header = ("# vt 小工具配置(由界面保存; 可直接手改)\n"
               "# 改完在界面点 Reload 生效, 或重新打开工具\n")
-    with open(path, "w", encoding="utf-8", newline="\n") as f:
-        f.write(header + text)
+    # 先写临时文件再改名: 中途崩了也不会把原来的配置写成半截
+    tmp = f"{path}.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+            f.write(header + text)
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
     return path
 
 
