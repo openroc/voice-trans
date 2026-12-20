@@ -12,6 +12,7 @@
 """
 
 import argparse
+import collections
 import io
 import json
 import os
@@ -703,71 +704,73 @@ def make_asr(args, silence=None):
 
 # ---------------------------------------------------------------------- 句子队列
 class JobQueue:
-    """实时链路的句子队列: 打断(barge-in)时不能把句子弄丢。
+    """实时链路的句子队列。
 
-    - gen: barge-in 时递增, 用来作废"正在播的那句"(它会被打断掉)
-    - bump(): 打断时把排队里的任务盖上新 gen 放回去 —— 排队没播的句子不能丢
-    - replay: 被打断的那些句单独存一份, 等用户说完(不说话了)再优先播,
-      这样它们既不丢, 也不会刚重播又被抢话打断
+    - q: 待播句子(deque)。新句从队尾入; 被打断的那句从**队首**塞回去,
+      这样它下一个就播, 不会排到一堆新句后面、过时才翻出来。
+    - gen: barge-in 时递增; bump() 给队列里所有句子盖新 gen(保持在原位),
+      避免它们被当成过期句丢掉。
+    - 放回队首的句子带 wait_silence: worker 等用户停口(1s 没人声)再播,
+      否则刚重播又被下一句抢话截断, 等于还是没播。
+    - 同一句最多放回 MAX_RESTORE 次: 用户一直在抢话就别再念旧句了。
     """
 
+    MAX_RESTORE = 1
+
     def __init__(self):
-        self.q = queue.Queue()
+        self.q = collections.deque()
         self.gen = 0
-        self.replay = []
         self.lock = threading.Lock()
 
     def put(self, zh, meta):
-        """新识别出来的句子入队(带上当前 generation)."""
+        """新识别出来的句子入队尾(带上当前 generation)."""
         with self.lock:
-            self.q.put((self.gen, zh, meta))
+            self.q.append((self.gen, zh, meta))
 
-    def take(self, timeout=0.2):
-        """取排队的下一个任务; 没有就返回 None."""
-        try:
-            return self.q.get(timeout=timeout)
-        except queue.Empty:
-            return None
-
-    def take_replay(self):
-        """取"被打断要重播"的第一句(优先播); 没有就返回 None."""
+    def front_needs_silence(self):
+        """队首是不是"被打断、要等停口"的句子."""
         with self.lock:
-            if not self.replay:
+            return bool(self.q and self.q[0][2].get("wait_silence"))
+
+    def take(self):
+        """取下队首任务; 没有就返回 None."""
+        with self.lock:
+            if not self.q:
                 return None
-            return self.replay.pop(0)
+            item = self.q.popleft()
+            item[2].pop("wait_silence", None)
+            return item
 
-    def requeue(self, zh, meta):
-        """被打断的那句存进重播队列(等用户不说话了再播)."""
-        with self.lock:
-            self.replay.append((self.gen, zh, meta))
+    def restore_front(self, zh, meta):
+        """被打断的句子塞回队首(盖当前 gen), 返回是否放回.
 
-    def pending_replay(self):
+        同一句最多放回 MAX_RESTORE 次, 再被打断就放弃 —— 用户一直在抢话说明不想听,
+        否则旧句会反复重播、越排越久。
+        """
         with self.lock:
-            return len(self.replay)
+            n = meta.get("_restores", 0)
+            if n >= self.MAX_RESTORE:
+                return False
+            meta["_restores"] = n + 1
+            meta["wait_silence"] = True
+            self.q.appendleft((self.gen, zh, meta))
+            return True
 
     def bump(self):
-        """打断: 作废正在播的那句, 但排队的句子留着(盖新 gen 放回去). 返回保留了几句."""
+        """打断: gen++, 队列里的句子全部盖新 gen(保持在原位, 不丢). 返回队里几句."""
         with self.lock:
             self.gen += 1
             g = self.gen
-            items = []
-            while True:
-                try:
-                    items.append(self.q.get_nowait())
-                except queue.Empty:
-                    break
-            for it in items:
-                self.q.put((g, it[1], it[2]))
-            return len(items)
+            self.q = collections.deque((g, zh, meta) for _, zh, meta in self.q)
+            return len(self.q)
 
     def clear(self):
         with self.lock:
-            self.replay = []
-            while True:
-                try:
-                    self.q.get_nowait()
-                except queue.Empty:
-                    break
+            self.q.clear()
+
+    def pending(self):
+        with self.lock:
+            return len(self.q)
 
 
 # ---------------------------------------------------------------------- translate
@@ -799,6 +802,19 @@ def cut_repetition(text, min_reps=3):
                     return " ".join(words[:i + w])
             i += 1
     return s
+
+
+def has_speech_content(text):
+    """转写里有没有"真说了东西"(不是纯静音标记/标点).
+
+    firered 在安静或杂音场景会吐出 '<sil>?' 这种结果, MT 翻成 '? </sil>',
+    TTS 读不出东西还会刷 [!!] 错误. 这类不算一句话, 进队列前直接丢掉.
+    """
+    if not text:
+        return False
+    s = re.sub(r"</?sil>", " ", str(text), flags=re.IGNORECASE)
+    s = re.sub(r"<[^>]*>", " ", s)  # 其它尖括号标记一并当作静音/控制符
+    return bool(re.search(r"[\w\u4e00-\u9fff]", s, flags=re.UNICODE))
 
 
 class OpusTranslator:
@@ -1189,7 +1205,6 @@ class Tts:
             try:
                 stream = sd.OutputStream(samplerate=sr, channels=channels, dtype="float32", device=device)
                 stream.start()
-                print(f"[TTS ] output stream {sr}Hz {channels}ch")
                 return stream, sr, channels
             except Exception as e:
                 last_err = e
@@ -1557,27 +1572,30 @@ def run_live(args):
 
         def worker():
             while not stop_flag.is_set():
-                item = None
-                # 被打断的那句优先播, 但要等用户先说完(1s 没人声)再播:
-                # 用户还在说话就播, 等下又被打断, 还是等于丢
-                if time.perf_counter() - last_voice_t[0] >= 1.0:
-                    item = jobs.take_replay()
+                # 队首若是"被打断要补播"的句子, 等用户停口(1s 没人声)再播:
+                # 用户还在说话就播, 等下又被打断, 还是等于没播。
+                # 等待期间不取后面的新句, 否则补播句又会排到新句后面(顺序乱)。
+                if jobs.front_needs_silence() and time.perf_counter() - last_voice_t[0] < 1.0:
+                    time.sleep(0.05)
+                    continue
+                item = jobs.take()
                 if item is None:
-                    item = jobs.take(timeout=0.2)
-                if item is None:
+                    time.sleep(0.05)
                     continue
                 if stop_flag.is_set():
                     continue
                 job_gen, zh, meta = item
-                # barge-in 后 generation 会递增; 过期任务重新排队(不丢句子), 避免播报旧句
                 t_job = time.perf_counter()
                 with jobs.lock:
                     cur_gen = jobs.gen
-                    if job_gen != cur_gen:
-                        jobs.q.put((cur_gen, zh, meta))
-                        continue
-                    # 只有当前 generation 的任务才允许清掉打断标志; 与 barge-in 的 gen++/set 同锁避免竞态
-                    interrupt.clear()
+                    stale = job_gen != cur_gen
+                    if not stale:
+                        # 只有当前 generation 的任务才允许清掉打断标志; 与 barge-in 的 gen++/set 同锁避免竞态
+                        interrupt.clear()
+                if stale:
+                    # 处理期间又被打断: 放回队首(不是队尾), 让刚说的先接上
+                    jobs.restore_front(zh, meta)
+                    continue
                 try:
                     t0 = time.perf_counter()
                     en = tr.translate(zh)
@@ -1586,12 +1604,16 @@ def run_live(args):
                         cur_gen = jobs.gen
                     if not en:
                         # 翻译是空的: 说出来(不然用户只看到"没反应", 以为卡住了)
-                        print(f"[worker] 译文是空的, 这句跳过: {zh!r}")
+                        print(f"[!!] 翻译为空, 跳过: {zh}")
                         continue
                     if interrupt.is_set() or stop_flag.is_set() or job_gen != cur_gen:
+                        # 翻译期间被打断/过期: 放回队首等停口后再处理
+                        if not stop_flag.is_set():
+                            jobs.restore_front(zh, meta)
                         continue
                     # 先把要播的英文打出来(播之前就能看到, 不用等 TTS 播完才知道念的什么)
-                    print(f"         -> EN: {en}")
+                    prefix = "英(补播)" if meta.get("_restores") else "英"
+                    print(f"  {prefix}: {en}")
                     t0 = time.perf_counter()
                     playing.set()
                     samples, sr, t_first, n_chunks = tts.synth(
@@ -1605,14 +1627,15 @@ def run_live(args):
                     with jobs.lock:
                         cur_gen = jobs.gen
                     if interrupt.is_set() or stop_flag.is_set() or job_gen != cur_gen:
-                        # 被抢话中断/过期的不打印"完成"结果;
-                        # 没停机的话把这句存进重播队列, 等用户说完再从头播(不丢句子)
+                        # 被抢话打断的不打印"完成"结果; 没停机就塞回队首, 等停口再播
                         if not stop_flag.is_set():
-                            jobs.requeue(zh, meta)
-                            print("        [barge-in] 这句等用户说完再重播")
+                            if jobs.restore_front(zh, meta):
+                                print("         [打断] 放回队首, 等你说完再补播")
+                            else:
+                                print("         [打断] 这句反复被打断, 不再补播")
                         continue
                     if len(samples) == 0:
-                        print(f"[worker] TTS 无输出(译文无可朗读内容): {en!r}")
+                        print(f"[!!] TTS 无输出(译文无可朗读内容): {en!r} | 中文: {zh}")
                         continue
                     first_ms = (t_first - t0) * 1000 if t_first else t_tts * 1000
                     # 各段延时: 排队(上一句还在跑) / 翻译 / TTS首包 / 端到端
@@ -1624,14 +1647,12 @@ def run_live(args):
                         e2e = (t_first - meta["t_speech_end"]) * 1000
                     tok = (getattr(tr, "last_usage", {}) or {}).get("completion_tokens")
                     mt_txt = f"MT {t_mt * 1000:.0f}ms" + (f"({tok}tok)" if tok else "")
-                    line = (f"         -> 排队 {q_ms:.0f}ms | {mt_txt} | "
-                            f"TTS首包 {first_ms:.0f}ms / 总 {t_tts * 1000:.0f}ms | "
-                            f"{n_chunks}块 {len(samples) / max(sr,1):.1f}s")
+                    parts = [f"排队 {q_ms:.0f}ms", mt_txt, f"TTS {first_ms:.0f}ms"]
                     if e2e is not None:
-                        line += f" | 语音停->出声 {e2e:.0f}ms"
+                        parts.append(f"端到端 {e2e:.0f}ms")
                     elif forced:
-                        line += " | 强制切句(用户未停口, 不计端到端)"
-                    print(line)
+                        parts.append("强制切句")
+                    print(f"         ↳ {' | '.join(parts)}")
                     asr_ms = meta.get("decode_ms")
                     rec.add(zh=zh, en=en,
                             asr_ms="" if asr_ms is None else asr_ms,
@@ -1640,7 +1661,7 @@ def run_live(args):
                             e2e_ms="" if e2e is None else e2e,
                             speech_s=meta.get("speech_s", 0))
                 except Exception as e:  # 单个句子出错不拖垮整个循环
-                    print(f"[worker error] {e}")
+                    print(f"[!!] 这句处理失败: {e}")
                 finally:
                     playing.clear()
                     current_out["stream"] = None
@@ -1675,7 +1696,8 @@ def run_live(args):
                 except Exception:
                     pass
             if not barge_reported:
-                print(f"        [barge-in] 停止播报; 排队的 {kept} 句留着, 播完继续")
+                extra = f"，排队的 {kept} 句留着稍后播" if kept else ""
+                print(f"         [打断] 停止播报{extra}")
                 barge_reported = True
 
         mic_sr = SAMPLE_RATE
@@ -1758,19 +1780,17 @@ def run_live(args):
                         zh = asr.take_final()
                         if not zh:
                             break
+                        if not has_speech_content(zh):
+                            continue  # <sil>? 之类静音误识别, 不当成一句话送去翻译/TTS
                         t_end = time.perf_counter()
                         meta = dict(getattr(asr, "last_meta", None) or {})
                         meta["t_text"] = meta.get("t_text", t_end)
                         meta["t_endpoint"] = meta.get("t_endpoint", t_end)
                         if not meta.get("t_speech_end"):
                             meta["t_speech_end"] = t_voice_end
-                        print(f"[ASR ] {zh}")
                         forced_tag = " [强制切句]" if meta.get("forced") else ""
-                        if meta.get("decode_ms") is not None:
-                            print(f"         端点->文本 {meta['decode_ms']:.0f}ms "
-                                  f"(语音 {meta.get('speech_s', 0):.1f}s, 送解码 {meta.get('audio_s', 0):.1f}s){forced_tag}")
-                        elif t_speech_start is not None:
-                            print(f"         speech->endpoint {1000 * (t_end - t_speech_start):.0f}ms{forced_tag}")
+                        print()
+                        print(f"  中: {zh}{forced_tag}")
                         t_speech_start = None
                         t_voice_end = None
                         jobs.put(zh, meta)

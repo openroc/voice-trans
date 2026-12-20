@@ -434,7 +434,7 @@ def test_job_queue_barge_in_keeps_pending():
     check("打断时保留排队里的句子", kept == 3, str(kept))
     got = []
     while True:
-        item = jq.take(timeout=0.05)
+        item = jq.take()
         if item is None:
             break
         got.append(item[1])
@@ -447,35 +447,58 @@ def test_job_queue_stale_job_not_dropped():
     jq = poc.JobQueue()
     jq.put("排队中的", {})
     jq.bump()                       # 打断: generation 变了
-    item = jq.take(timeout=0.05)
+    item = jq.take()
     check("打断后取到的任务 generation 是新的", item[0] == jq.gen,
           f"{item[0]} vs {jq.gen}")
 
 
-def test_job_queue_replay_first():
-    """被打断的那些句单独存一份, 等用户说完再优先播(不丢句子)"""
+def test_job_queue_restore_front():
+    """被打断的那句塞回队首, 下一个就播它(不会排到新句后面)"""
     jq = poc.JobQueue()
     jq.put("排队的", {})
-    jq.requeue("被打断的", {})
-    jq.requeue("也被打断的", {})
-    check("重播队列里有 2 句", jq.pending_replay() == 2, str(jq.pending_replay()))
-    first = jq.take_replay()
-    check("先取到的是先被打断那句", first[1] == "被打断的", str(first[1]))
-    second = jq.take_replay()
-    check("再取到的是第二句", second[1] == "也被打断的", str(second[1]))
-    check("重播取完了", jq.take_replay() is None)
-    normal = jq.take(timeout=0.05)
-    check("普通队列的句子还在", normal[1] == "排队的", str(normal[1]))
+    jq.restore_front("被打断的", {})
+    check("队首标记为要等停口", jq.front_needs_silence())
+    first = jq.take()
+    check("先取到的是被打断那句", first[1] == "被打断的", str(first[1]))
+    check("取出来后清掉等停口标记", not first[2].get("wait_silence"))
+    normal = jq.take()
+    check("普通队列的句子还在后面", normal[1] == "排队的", str(normal[1]))
+    check("取空了", jq.take() is None)
 
 
 def test_job_queue_clear():
     """退出时要能把队列清空"""
     jq = poc.JobQueue()
     jq.put("一句", {})
-    jq.requeue("重播", {})
+    jq.restore_front("补播", {})
     jq.clear()
-    check("清空后取不到任务", jq.take(timeout=0.05) is None)
-    check("清空后重播队列也是空的", jq.pending_replay() == 0)
+    check("清空后取不到任务", jq.take() is None)
+    check("清空后队列长度是 0", jq.pending() == 0)
+
+
+def test_job_queue_restore_bounded():
+    """连续抢话时同一句不能无限补播, 再被打断就放弃"""
+    jq = poc.JobQueue()
+    meta = {}
+    check("第一次放回队首成功", jq.restore_front("反复被打断的", meta))
+    jq.take()
+    check("第二次放回被拒(不再补播)", not jq.restore_front("反复被打断的", meta))
+    check("队列里没有残留", jq.pending() == 0)
+
+    # bump 不能把补播标记弄丢: 打断后仍要等停口, 否则刚补播又被截断
+    jq2 = poc.JobQueue()
+    m2 = {}
+    jq2.restore_front("补播", m2)
+    jq2.bump()
+    check("打断后补播标记还在", jq2.front_needs_silence())
+
+
+def test_has_speech_content():
+    """firered 的静音误识别 <sil>? 不该当成一句话送去翻译/TTS"""
+    for s in ("<sil>?", "？", "? </sil>", "…", "  <sil>  </sil>  "):
+        check(f"过滤无内容转写 {s!r}", not poc.has_speech_content(s))
+    for s in ("嗯", "go", "a", "123", "今天几号", "<sil>? 你好"):
+        check(f"保留有内容转写 {s!r}", poc.has_speech_content(s))
 
 
 def test_mt_empty_translation_retried():
@@ -1197,8 +1220,10 @@ def main():
         test_doctor_alert,
         test_job_queue_barge_in_keeps_pending,
         test_job_queue_stale_job_not_dropped,
-        test_job_queue_replay_first,
+        test_job_queue_restore_front,
         test_job_queue_clear,
+        test_job_queue_restore_bounded,
+        test_has_speech_content,
         test_mt_empty_translation_retried,
         test_mt_chinese_echo_retried,
         test_cut_repetition,
