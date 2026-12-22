@@ -31,11 +31,15 @@ import numpy as np
 import sherpa_onnx
 import sounddevice as sd
 
-ROOT = os.path.dirname(os.path.abspath(__file__))
-MODELS = os.path.join(ROOT, "models")
-ASR_DIR = os.path.join(MODELS, "asr")
-DEFAULT_TTS_DIR = os.path.join(MODELS, "tts", "vits-piper-en_US-lessac-medium")
-MT_DIR = os.path.join(MODELS, "mt")
+# 模型/运行时的路径规则放在共享内核里(纯 stdlib): poc.py 和 vt/doctor.py 都要用,
+# 免得预检为了看几个文件在不在就把 torch/transformers 拉起来。
+import model_paths
+
+ROOT = model_paths.ROOT
+MODELS = model_paths.MODELS
+ASR_DIR = model_paths.ASR_DIR
+DEFAULT_TTS_DIR = model_paths.DEFAULT_TTS_DIR
+MT_DIR = model_paths.MT_DIR
 
 SAMPLE_RATE = 16000
 FRAME_MS = 100
@@ -172,23 +176,8 @@ class StreamingAsr:
 
 # ------------------------------------------------------- ASR (FireRedASR2-AED / GGUF)
 def _find_firered_exe(explicit=None):
-    if explicit:
-        # 显式指定时不静默回退到默认二进制, 否则用户以为在测自定义 runtime 其实没有
-        if not os.path.isfile(explicit):
-            raise FileNotFoundError(f"指定的 crispasr 可执行文件不存在: {explicit}")
-        return explicit
-    candidates = [
-        # 本机源码编译的 CUDA 版 (sm_61, 无 AVX2 基线) — 优先
-        os.path.join(ROOT, "tools", "crispasr-src", "build-cuda", "bin", "crispasr.exe"),
-        os.path.join(ROOT, "tools", "crispasr", "cuda", "crispasr-windows-x86_64-cuda126-non-cuda", "crispasr.exe"),
-        os.path.join(ROOT, "tools", "crispasr", "crispasr-windows-x86_64-cpu-legacy", "crispasr.exe"),
-    ]
-    for c in candidates:
-        if c and os.path.isfile(c):
-            return c
-    raise FileNotFoundError(
-        "找不到 crispasr.exe, 请用 --firered-exe 指定 (CrispASR runtime, 支持 firered-asr GGUF)"
-    )
+    # 规则在共享内核 model_paths 里(预检也要用, 但预检不该 import poc)
+    return model_paths.find_firered_exe(explicit)
 
 
 class FireRedAsr:
@@ -1106,31 +1095,8 @@ _SPLIT_RE = re.compile(r"(?<=[.!?;,，。！？；])\s*")
 
 
 def _find_tts_onnx(model_dir):
-    files = [f for f in os.listdir(model_dir) if f.endswith(".onnx")]
-    if not files:
-        raise FileNotFoundError(f"no .onnx model found in {model_dir}")
-    if len(files) == 1:
-        return os.path.join(model_dir, files[0])
-    # 多个 onnx 时: 优先挑文件名和目录名对得上的(目录名一般是 <厂商>-<音色>),
-    # 否则退回文件名最短的, 免得加载到目录里多余的模型
-    base = os.path.basename(os.path.normpath(model_dir)).lower()
-
-    def score(f):
-        stem = os.path.splitext(f)[0].lower()
-        if not stem:
-            return (4, 0, f)
-        if stem == base:
-            return (0, -len(stem), f)      # 完全同名
-        if base.endswith(stem):
-            return (1, -len(stem), f)      # 去掉厂商前缀后的同名, 越长越具体
-        if stem in base:
-            return (2, -len(stem), f)
-        if base in stem:
-            return (3, -len(stem), f)
-        return (4, len(stem), f)            # 兜底: 最短文件名(同名长度按字典序, 保证可复现)
-
-    files.sort(key=score)
-    return os.path.join(model_dir, files[0])
+    # 规则在共享内核 model_paths 里(预检也要用, 但预检不该 import poc)
+    return model_paths.find_tts_onnx(model_dir)
 
 
 def split_text(text, max_chars=80):
@@ -1950,7 +1916,13 @@ def check(args):
         asr.close()
 
 
-def main():
+def build_parser():
+    """命令行解析器。
+
+    单独拆出来是为了让 vt/config.py 的默认值能对着它校验(见 tools/test_units.py
+    里的"配置默认值和 poc.py 的默认值一致"那条用例): 两边默认值不一致的话,
+    界面默认值就会和实际跑起来的不一样, 这种错很难自己发现。
+    """
     ap = argparse.ArgumentParser()
     ap.add_argument("--file")
     ap.add_argument("--out", default="out.wav")
@@ -2005,7 +1977,11 @@ def main():
     ap.add_argument("--threads", type=int, default=8, help="ASR 线程数")
     ap.add_argument("--list-devices", action="store_true")
     ap.add_argument("--check", action="store_true")
-    args = ap.parse_args()
+    return ap
+
+
+def main():
+    args = build_parser().parse_args()
 
     log_fh = open_log_file(getattr(args, "log_file", None))
     try:

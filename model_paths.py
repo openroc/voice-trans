@@ -1,0 +1,90 @@
+"""模型/运行时文件的位置和查找规则(纯 stdlib, 谁都能 import)。
+
+为什么单独放一个模块:
+- poc.py(核心链路)和 vt/doctor.py(预检)都要知道"模型在哪、crispasr 在哪、
+  TTS 音色该选哪个"。以前预检是 import poc 拿这些的, 结果为了看几个文件
+  在不在, 把 torch/transformers/sherpa_onnx 全拉起来了(慢, 还占内存)。
+- poc.py 保持能独立跑(`python poc.py`), 所以这个模块放在仓库根目录,
+  放在 vt/ 包的外面, 两边都能 import, 谁也不依赖谁。
+
+分层位置: 共享内核(最底层) <- 核心链路(poc.py) / 应用层(vt/*)
+"""
+import os
+
+ROOT = os.path.dirname(os.path.abspath(__file__))
+MODELS = os.path.join(ROOT, "models")
+ASR_DIR = os.path.join(MODELS, "asr")
+MT_DIR = os.path.join(MODELS, "mt")
+DEFAULT_TTS_DIR = os.path.join(MODELS, "tts", "vits-piper-en_US-lessac-medium")
+VAD_MODEL = os.path.join(MODELS, "vad", "silero_vad.onnx")
+
+SHERPA_FILES = ("tokens.txt", "encoder.int8.onnx", "decoder.int8.onnx")
+
+
+def sherpa_model_files():
+    """sherpa 后端要的三个模型文件(全路径)。"""
+    return [os.path.join(ASR_DIR, n) for n in SHERPA_FILES]
+
+
+def find_firered_exe(explicit=None):
+    """找 crispasr.exe; 显式指定的不存在就直接报错(不静默回退)。
+
+    显式指定时不回退是有意的: 否则用户以为在测自定义 runtime, 其实没有。
+    """
+    if explicit:
+        if not os.path.isfile(explicit):
+            raise FileNotFoundError(f"指定的 crispasr 可执行文件不存在: {explicit}")
+        return explicit
+    candidates = [
+        # 本机源码编译的 CUDA 版 (sm_61, 无 AVX2 基线) — 优先
+        os.path.join(ROOT, "tools", "crispasr-src", "build-cuda", "bin", "crispasr.exe"),
+        os.path.join(ROOT, "tools", "crispasr", "cuda", "crispasr-windows-x86_64-cuda126-non-cuda", "crispasr.exe"),
+        os.path.join(ROOT, "tools", "crispasr", "crispasr-windows-x86_64-cpu-legacy", "crispasr.exe"),
+    ]
+    for c in candidates:
+        if c and os.path.isfile(c):
+            return c
+    raise FileNotFoundError(
+        "找不到 crispasr.exe, 请用 --firered-exe 指定 (CrispASR runtime, 支持 firered-asr GGUF)"
+    )
+
+
+def find_tts_onnx(model_dir):
+    """音色目录里挑一个 .onnx; 多个时挑文件名和目录名对得上的那个。"""
+    files = [f for f in os.listdir(model_dir) if f.endswith(".onnx")]
+    if not files:
+        raise FileNotFoundError(f"no .onnx model found in {model_dir}")
+    if len(files) == 1:
+        return os.path.join(model_dir, files[0])
+    # 多个 onnx 时: 优先挑文件名和目录名对得上的(目录名一般是 <厂商>-<音色>),
+    # 否则退回文件名最短的, 免得加载到目录里多余的模型
+    base = os.path.basename(os.path.normpath(model_dir)).lower()
+
+    def score(f):
+        stem = os.path.splitext(f)[0].lower()
+        if not stem:
+            return (4, 0, f)
+        if stem == base:
+            return (0, -len(stem), f)      # 完全同名
+        if base.endswith(stem):
+            return (1, -len(stem), f)      # 去掉厂商前缀后的同名, 越长越具体
+        if stem in base:
+            return (2, -len(stem), f)
+        if base in stem:
+            return (3, -len(stem), f)
+        return (4, len(stem), f)            # 兜底: 最短文件名(同名长度按字典序, 保证可复现)
+
+    files.sort(key=score)
+    return os.path.join(model_dir, files[0])
+
+
+def wav_duration(path):
+    """读 wav 的时长(秒); 读不了就抛异常(调用方自己兜)。
+
+    只用 stdlib 的 wave: 预检只要知道"这个提示音多长", 不值得为了它把 numpy 拉起来。
+    """
+    import wave
+    with wave.open(path, "rb") as w:
+        frames = w.getnframes()
+        rate = w.getframerate() or 1
+    return frames / float(rate)

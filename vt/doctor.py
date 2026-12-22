@@ -14,6 +14,11 @@ import os
 import subprocess
 import sys
 
+# 模型/运行时的路径规则在共享内核里(纯 stdlib)。
+# 以前这里 import poc 拿路径, 结果预检会把 torch/transformers/sherpa_onnx
+# 全拉起来 —— 为了看几个文件在不在, 代价太大。
+import model_paths
+
 from . import config as cfgmod
 from . import llamactl
 
@@ -56,9 +61,7 @@ def check_imports(cfg):
 def check_asr_files(cfg):
     a = cfg["asr"]
     if a["backend"] == "sherpa":
-        import poc
-        need = [os.path.join(poc.ASR_DIR, n)
-                for n in ("tokens.txt", "encoder.int8.onnx", "decoder.int8.onnx")]
+        need = model_paths.sherpa_model_files()
         missing = [p for p in need if not os.path.isfile(p)]
         if missing:
             return Check(ERROR, "sherpa 模型", "缺: " + ", ".join(missing),
@@ -66,19 +69,18 @@ def check_asr_files(cfg):
         return Check(OK, "sherpa 模型", "tokens/encoder/decoder 都在")
 
     # firered
-    import poc
     model = cfgmod.resolve_path(a["firered"]["model"])
     if not os.path.isfile(model):
         return Check(ERROR, "FireRed 模型", f"缺: {model}",
                     "在界面里改成实际的 GGUF 路径")
     try:
-        exe = poc._find_firered_exe(cfgmod.resolve_path(a["firered"]["exe"]) or None)
+        exe = model_paths.find_firered_exe(cfgmod.resolve_path(a["firered"]["exe"]) or None)
     except FileNotFoundError as e:
         return Check(ERROR, "crispasr", str(e),
                     "编译 CUDA 版(README「ASR 后端」有步骤)或在界面指定 --firered-exe")
     detail = f"{os.path.basename(model)} / {os.path.basename(exe)}"
     if a["firered"]["mode"] == "server" and not a["firered"]["url"]:
-        vad = os.path.join(poc.MODELS, "vad", "silero_vad.onnx")
+        vad = model_paths.VAD_MODEL
         if not os.path.isfile(vad):
             return Check(ERROR, "Silero VAD", f"缺: {vad}",
                         "下载: https://hf-mirror.com/csukuangfj/vad/resolve/main/silero_vad.onnx")
@@ -87,13 +89,12 @@ def check_asr_files(cfg):
 
 
 def check_tts(cfg):
-    import poc
     d = cfgmod.resolve_path(cfg["tts"]["model_dir"])
     if not os.path.isdir(d):
         return Check(ERROR, "TTS 模型", f"目录不存在: {d}",
                     "在界面里改成实际音色目录")
     try:
-        onnx = poc._find_tts_onnx(d)
+        onnx = model_paths.find_tts_onnx(d)
     except Exception as e:
         return Check(ERROR, "TTS 模型", str(e), "确认目录里有 .onnx 音色文件")
     return Check(OK, "TTS 模型", os.path.basename(onnx))
@@ -109,15 +110,11 @@ def check_alert(cfg):
         return Check(ERROR, "提示音", f"文件不存在: {p or '(空)'}",
                     "在界面里选一个 wav, 或取消勾选")
     try:
-        import poc
-        loaded = poc.load_wav_mono(p)
+        dur = model_paths.wav_duration(p)
     except Exception as e:
         return Check(ERROR, "提示音", f"读不了: {e}", "换成一个正常的 wav")
-    if loaded is None:
-        return Check(ERROR, "提示音", f"读不了: {p}", "换成一个正常的 wav")
-    samples, sr = loaded
     return Check(OK, "提示音",
-                 f"{os.path.basename(p)} ({len(samples)/sr:.2f}s) "
+                 f"{os.path.basename(p)} ({dur:.2f}s) "
                  f"-> 英文前等 {float(au.get('alert_delay') or 0):.1f}s")
 
 
