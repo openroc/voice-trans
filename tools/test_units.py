@@ -1013,11 +1013,11 @@ def test_config_defaults_match_poc():
 
 
 def test_no_console_window():
-    """双击 vt.cmd 不该留黑色控制台窗口。
+    """双击 vt-gui.cmd 不该留黑色控制台窗口。
 
     坑: .venv\\Scripts\\pythonw.exe 是 uv 的转发器, PE 子系统其实是
     WINDOWS_CUI(控制台), 不是 GUI。`start` 它就会分配一个可见控制台,
-    黑窗口一直挂到 GUI 退出。所以 vt.cmd 改走 vt.launcher, 用
+    黑窗口一直挂到 GUI 退出。所以 vt-gui.cmd 改走 vt.launcher, 用
     CREATE_NO_WINDOW 拉起 GUI。
     """
     import ctypes
@@ -1073,7 +1073,7 @@ def test_no_console_window():
         return out
 
     # 1) venv 里的 pythonw.exe 其实是控制台子系统 -> 这正是黑窗口的来源,
-    #    所以 vt.cmd 不能用 `start` 拉它, 得走 vt.launcher
+    #    所以 vt-gui.cmd 不能用 `start` 拉它, 得走 vt.launcher
     pyw = os.path.join(ROOT, ".venv", "Scripts", "pythonw.exe")
     if os.path.isfile(pyw):
         import struct
@@ -1084,7 +1084,7 @@ def test_no_console_window():
         check("venv 的 pythonw.exe 是控制台子系统(所以不能 start 它)",
               subsystem == 3, f"subsystem={subsystem}(3=控制台)")
 
-    cmd_path = os.path.join(ROOT, "vt.cmd")
+    cmd_path = os.path.join(ROOT, "vt-gui.cmd")
     with open(cmd_path, "r", encoding="utf-8") as f:
         cmd_text = f.read()
     # 只看真正的命令行, 别把 REM 注释里提到的 start/pythonw 也算进去
@@ -1095,10 +1095,10 @@ def test_no_console_window():
             continue
         cmd_lines.append(stripped.lower())
     active = "\n".join(cmd_lines)
-    check("vt.cmd 不用 start 拉 pythonw(会留黑窗口)",
+    check("vt-gui.cmd 不用 start 拉 pythonw(会留黑窗口)",
           not ("start" in active and "pythonw" in active),
-          "vt.cmd 里还有 start pythonw")
-    check("vt.cmd 的 GUI 分支走 vt.launcher",
+          "vt-gui.cmd 里还有 start pythonw")
+    check("vt-gui.cmd 的 GUI 分支走 vt.launcher",
           "vt.launcher" in active,
           active)
 
@@ -1134,6 +1134,56 @@ def test_no_console_window():
             pass
     check("拉起 GUI 不会冒出控制台窗口", not new,
           ", ".join(f"{exe_of(p)}(pid {p})" for p in new))
+
+
+def test_entry_scripts():
+    """入口脚本: vt-gui.cmd 只管开界面, vt-cli.ps1 只管命令行前台
+
+    契约: vt-cli.ps1 先问 `vt cli-args` 要"配置对应的 pipeline.py 参数",
+    再把命令行上临时给的接在后面 —— 所以 cli-args 必须输出 JSON 数组,
+    且不含脚本名(argv[1:])。
+    """
+    import json
+
+    gui_cmd = os.path.join(ROOT, "vt-gui.cmd")
+    cli_ps1 = os.path.join(ROOT, "vt-cli.ps1")
+    check("vt-gui.cmd 在仓库里", os.path.isfile(gui_cmd), gui_cmd)
+    check("vt-cli.ps1 在仓库里", os.path.isfile(cli_ps1), cli_ps1)
+    check("旧名字 vt.cmd 已经不存在",
+          not os.path.exists(os.path.join(ROOT, "vt.cmd")), "vt.cmd")
+    check("旧名字 run.ps1 已经不存在",
+          not os.path.exists(os.path.join(ROOT, "run.ps1")), "run.ps1")
+
+    if os.path.isfile(cli_ps1):
+        text = open(cli_ps1, "rb").read().decode("utf-8-sig")
+        check("vt-cli.ps1 走 cli-args 拿配置参数", "cli-args" in text)
+        check("vt-cli.ps1 不再自己抄一份设备/后端默认值",
+              "--asr-backend" not in text and "--out-device" not in text)
+
+    # cli-args 的输出契约
+    proc = subprocess.run([sys.executable, "-m", "vt", "cli-args"],
+                          cwd=ROOT, capture_output=True, text=True,
+                          encoding="utf-8", timeout=120)
+    check("vt cli-args 能跑通", proc.returncode == 0, proc.stderr[-300:])
+    if proc.returncode != 0:
+        return
+    line = ""
+    for ln in proc.stdout.splitlines():
+        if ln.strip().startswith("["):
+            line = ln
+            break
+    check("vt cli-args 输出 JSON 数组", bool(line), proc.stdout[-300:])
+    if not line:
+        return
+    try:
+        argv = json.loads(line)
+    except ValueError as e:
+        check("vt cli-args 输出是合法 JSON", False, str(e))
+        return
+    check("vt cli-args 输出是参数列表", isinstance(argv, list), type(argv).__name__)
+    check("vt cli-args 不含脚本名", "pipeline.py" not in argv, str(argv[:3]))
+    check("vt cli-args 给出关键参数",
+          "--asr-backend" in argv and "--mt-backend" in argv, str(argv[:8]))
 
 
 def test_icon_asset():
@@ -1700,6 +1750,7 @@ def main():
         test_event_reader,
         test_pair_store,
         test_no_console_window,
+        test_entry_scripts,
         test_icon_asset,
         test_quit_button,      # 会销毁 Tk root, 放最后
     ]

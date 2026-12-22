@@ -8,8 +8,10 @@
 依赖**只能往下**，同层之间不互相依赖。
 
 ```
-L4 入口层     vt/__main__.py      命令行入口(gui/doctor/run/file/devices)
+L4 入口层     vt/__main__.py      命令行入口(gui/doctor/run/file/devices/cli-args)
                vt/launcher.py      无控制台窗口拉起 GUI
+               vt-gui.cmd          双击开 GUI 的壳(cmd 脚本, 纯 ASCII)
+               vt-cli.ps1          命令行前台入口(PowerShell)
 
 L3 视图层     vt/gui.py           Tk 控件 + 事件绑定。只管"显示"和"收集输入"
 
@@ -61,6 +63,8 @@ L0 共享内核   model_paths.py      模型/运行时文件的路径规则(纯 
   所以能不建窗口就单测。
 - `pipeline.py` 不 import `vt/` 任何东西；`vt/` 只有 `__main__.py` 的 run/file/devices
   子命令会 import `pipeline`（在进程内直接跑链路）。
+- 两个入口脚本的分工：`vt-gui.cmd` 只管拉 GUI（双击用），`vt-cli.ps1` 只管命令行前台。
+  参数只有一处来源 —— `config.toml`；脚本不再自己抄一份默认值。
 
 ## 3. 跨进程契约
 
@@ -69,6 +73,7 @@ L0 共享内核   model_paths.py      模型/运行时文件的路径规则(纯 
 | 契约 | 位置 | 说明 |
 | --- | --- | --- |
 | 命令行参数 | `vt/config.py: build_args / args_to_cli` | 界面拼出 `pipeline.py` 的参数 |
+| 命令行参数(脚本) | `vt/__main__.py: cli-args` | `vt-cli.ps1` 先问 vt 要配置对应的参数(JSON 数组), 再把命令行上临时给的接在后面, 最后起 `pipeline.py` |
 | 事件文件 | `pipeline.py: open_event_file / emit_event` + `vt/events.py` | `--event-file` 写 JSONL(一行一个 JSON)，界面按 `id` 把中英配对 |
 | 日志文本 | `pipeline.py` 打印 + `vt/gui.py: _pump` | `[mic]` = 初始化完了；关键字 `error/warn` 决定日志着色 |
 

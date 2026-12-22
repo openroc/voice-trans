@@ -1,12 +1,14 @@
-"""vt 命令行入口: python -m vt [gui|doctor|run|file|devices]
+"""vt 命令行入口: python -m vt [gui|doctor|run|file|devices|cli-args]
 
-gui     打开图形界面(默认)
-doctor  预检(加 --start-llama 才会尝试拉起 llama-server)
-run     按配置跑实时链路
-file    按配置跑文件模式: python -m vt file <wav> [--out out.wav]
-devices 列出音频设备
+gui      打开图形界面(默认)
+doctor   预检(加 --start-llama 才会尝试拉起 llama-server)
+run      按配置跑实时链路
+file     按配置跑文件模式: python -m vt file <wav> [--out out.wav]
+devices  列出音频设备
+cli-args 把配置转成 pipeline.py 的命令行参数, 以 JSON 数组输出(给 vt-cli.ps1 用)
 """
 import argparse
+import json
 import os
 import sys
 
@@ -64,6 +66,19 @@ def cmd_devices(args, cfg):
     return 0
 
 
+def cmd_cli_args(args, cfg):
+    """把配置转成 pipeline.py 的命令行参数, 以 JSON 数组输出。
+
+    vt-cli.ps1 用它拿到"当前配置对应的参数", 再在后面追加命令行上临时给的
+    参数(argparse 后给的值覆盖先给的), 最后直接起 pipeline.py。
+    输出里不含脚本名(argv[1:]), 调用方自己知道要跑哪个文件。
+    """
+    ns = cfgmod.build_args(cfg)
+    argv = cfgmod.args_to_cli(ns)
+    print(json.dumps(argv[1:], ensure_ascii=False))
+    return 0
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="vt", description="中文语音->英文语音 小工具")
     ap.add_argument("--config", default=cfgmod.CONFIG_PATH, help="配置文件路径")
@@ -77,6 +92,7 @@ def main(argv=None):
     p_file.add_argument("wav")
     p_file.add_argument("--out", default="out.wav")
     sub.add_parser("devices", help="列出音频设备")
+    sub.add_parser("cli-args", help="输出配置对应的 pipeline.py 参数(JSON)")
     args = ap.parse_args(argv)
 
     os.chdir(ROOT)
@@ -86,7 +102,8 @@ def main(argv=None):
 
     cmd = args.cmd or "gui"
     fn = {"gui": cmd_gui, "doctor": cmd_doctor, "run": cmd_run,
-          "file": cmd_file, "devices": cmd_devices}[cmd]
+          "file": cmd_file, "devices": cmd_devices,
+          "cli-args": cmd_cli_args}[cmd]
     return fn(args, cfg) or 0
 
 

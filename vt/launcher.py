@@ -3,7 +3,7 @@
 为什么需要这个:
   .venv\\Scripts\\pythonw.exe 名字看着像"无窗口版", 但它其实是 uv 的转发器 ——
   PE 子系统是 WINDOWS_CUI(控制台), 真正的解释器由它再拉起一个 python.exe。
-  于是双击 vt.cmd 时 `start` 给它分配了一个控制台, 那个黑窗口就一直挂在
+  于是双击 vt-gui.cmd 时 `start` 给它分配了一个控制台, 那个黑窗口就一直挂在
   屏幕上(直到 GUI 退出)。
 
 这里不用 venv 里的 pythonw, 而是:

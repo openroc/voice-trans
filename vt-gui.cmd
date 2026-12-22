@@ -1,10 +1,12 @@
 @echo off
-REM vt launcher (ASCII only: cmd.exe decodes .bat with the OEM codepage,
-REM so non-ASCII comments here break parsing).
-REM   vt.cmd            -> open the GUI (no console window)
-REM   vt.cmd doctor     -> run preflight checks
-REM   vt.cmd run        -> run the live pipeline with the saved config
-REM   vt.cmd file x.wav -> run file mode with the saved config
+REM vt-gui.cmd: open the vt GUI (no console window).
+REM ASCII only: cmd.exe decodes .bat with the OEM codepage,
+REM so non-ASCII comments here break parsing.
+REM   vt-gui.cmd            -> open the GUI
+REM   vt-gui.cmd doctor     -> run preflight checks in this console
+REM   vt-gui.cmd run        -> run the live pipeline with the saved config
+REM   vt-gui.cmd file x.wav -> run file mode with the saved config
+REM For plain command-line use, see vt-cli.ps1 (PowerShell).
 cd /d "%~dp0"
 REM Do NOT force PYTHONIOENCODING here: Python 3.6+ already writes to the
 REM Windows console via Unicode (PEP 528). Forcing utf-8 makes the bytes

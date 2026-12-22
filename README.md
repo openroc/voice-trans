@@ -13,8 +13,10 @@
 
 两种用法：
 
-- **图形界面**（日常用）：双击 `vt.cmd`。一个窗口管住「选参数 → 启停 → 看日志」，
-  右边是**中英对照表**（点英文那行就复制到剪贴板）。见 [界面 vt](#界面-vt)。
+- **图形界面**（日常用）：双击 `vt-gui.cmd`。一个窗口管住「选参数 → 启停 → 看日志」，
+  右边是**中英对照表**（点英文那行就复制到剪贴板）。见 [图形界面 vt-gui](#图形界面-vt-gui)。
+- **命令行前台**（脚本 / 调试用）：`.\vt-cli.ps1`。参数跟界面共用一份 `config.toml`，
+  命令行上临时加的能覆盖配置。见 [命令行 vt-cli](#命令行-vt-cli)。
 - **命令行**（脚本 / 调试用）：`python pipeline.py --asr-backend firered --mt-backend llama …`。
   `pipeline.py` 始终能单独跑，不依赖界面。
 
@@ -25,7 +27,8 @@
 
 ## 导航
 
-- [快速开始](#快速开始) · [界面 vt](#界面-vt) · [命令行参数速查](#命令行参数速查) · [文件结构](#文件结构)
+- [快速开始](#快速开始) · [图形界面 vt-gui](#图形界面-vt-gui) · [命令行 vt-cli](#命令行-vt-cli)
+- [命令行参数速查](#命令行参数速查) · [文件结构](#文件结构)
 - [实时模式行为](#实时模式行为) · [ASR 后端](#asr-后端) · [GPU 翻译方案](#gpu-翻译方案)
 - [输出到虚拟麦克风](#输出到虚拟麦克风)
 - [实测数据](#实测数据) · [分环节延时评估](#分环节延时评估)
@@ -41,11 +44,11 @@ uv pip install -r requirements.txt
 # 1) 预检: 模型 / 设备 / llama-server / 残留进程, 有问题它会告诉你怎么修
 .venv\Scripts\python.exe -m vt doctor
 
-# 2) 图形界面(日常用这个; 双击 vt.cmd 也一样)
+# 2) 图形界面(日常用这个; 双击 vt-gui.cmd 也一样)
 .venv\Scripts\python.exe -m vt gui
 
-# 3) 纯命令行: 对麦克风说中文, 停顿后听英文
-.venv\Scripts\python.exe pipeline.py
+# 3) 命令行前台(按 config.toml 跑, Ctrl+C 退出)
+.\vt-cli.ps1
 
 # 4) 离线单元测试(不需要 GPU / 麦克风 / llama-server)
 .venv\Scripts\python.exe tools\test_units.py
@@ -89,7 +92,7 @@ Invoke-WebRequest -Uri https://hf-mirror.com/csukuangfj/vad/resolve/main/silero_
 > `tools\test_units.py` 覆盖切句边界、转写重试、CSV 延时字段、TTS 告警、界面逻辑等，
 > 改完代码先跑它。
 
-## 界面 vt
+## 图形界面 vt-gui
 
 不想记一串命令行参数的话用 `vt`：一个窗口管住「选参数 → 启停 → 看日志」，
 主界面右边是**中英对照表**（点英文那行就复制到剪贴板），日志在单独的窗口里看。
@@ -97,7 +100,7 @@ Invoke-WebRequest -Uri https://hf-mirror.com/csukuangfj/vad/resolve/main/silero_
 ### 启动
 
 ```powershell
-# 双击 vt.cmd(不留黑色控制台窗口), 或
+# 双击 vt-gui.cmd(不留黑色控制台窗口), 或
 .venv\Scripts\python.exe -m vt gui
 ```
 
@@ -109,7 +112,7 @@ Invoke-WebRequest -Uri https://hf-mirror.com/csukuangfj/vad/resolve/main/silero_
 | `python -m vt file x.wav` | 按配置跑文件模式 |
 | `python -m vt devices` | 列出音频设备 |
 
-> `vt.cmd` 也能在 cmd 里跑（`vt.cmd doctor`），但它的输出按 cmd 的代码页（cp936）编码，
+> `vt-gui.cmd` 也能在 cmd 里跑（`vt-gui.cmd doctor`），但它的输出按 cmd 的代码页（cp936）编码，
 > 被 PowerShell 管道接住时可能显示乱码 —— 在 PowerShell 里直接用 `python -m vt ...` 就行。
 
 ### 常用操作
@@ -178,12 +181,47 @@ Invoke-WebRequest -Uri https://hf-mirror.com/csukuangfj/vad/resolve/main/silero_
 
 ### 实现备注（别踩的坑）
 
-- 双击 `vt.cmd` 只弹界面、不留黑色控制台窗口：靠 `vt/launcher.py` 用 `CREATE_NO_WINDOW`
+- 双击 `vt-gui.cmd` 只弹界面、不留黑色控制台窗口：靠 `vt/launcher.py` 用 `CREATE_NO_WINDOW`
   拉起 GUI —— **不能**改回 `start .venv\Scripts\pythonw.exe`，那个 `pythonw.exe` 是 uv 的
   转发器，PE 子系统其实是「控制台」而不是 GUI，`start` 它会分配一个可见控制台，
   黑窗口会一直挂到界面退出。
 - 其它实现上的坑（托盘事件码、`tk.Text` 折行、日志框的 `disabled` 状态等）记在
   [ARCHITECTURE.md](ARCHITECTURE.md) 里。
+
+## 命令行 vt-cli
+
+`vt-cli.ps1` 是给命令行前台用的：**参数跟界面共用同一份 `config.toml`**，
+不用再在脚本里抄一份默认值（抄两份迟早对不上）。
+
+```powershell
+# 按 config.toml 跑实时链路(前台, Ctrl+C 退出)
+.\vt-cli.ps1
+
+# 临时改参数: 命令行上写的覆盖 config.toml 里的同名项
+.\vt-cli.ps1 -- --endpoint-silence 1.2 --mic 61
+
+# 预检 / 列设备 / 文件模式
+.\vt-cli.ps1 doctor
+.\vt-cli.ps1 devices
+.\vt-cli.ps1 file models\asr\test_wavs_1.wav
+```
+
+要点：
+
+- **参数优先级**：命令行 > `config.toml` > `pipeline.py` 自带默认值。
+  脚本先问 `vt` 要「当前配置对应的参数」（`python -m vt cli-args`），再把命令行上
+  临时给的接在后面 —— argparse 后给的值覆盖先给的。
+- **启动前会提示残留 crispasr 进程**（每个约占 1.4GB 显存，容易 CUDA OOM），
+  只提示不自动杀，清理用 `.\tools\kill_crispasr.ps1`。
+- 文件模式：`.\vt-cli.ps1 file in.wav` 里的 `in.wav` 会转成 `--file in.wav`，
+  输出还是 `out.wav`（可用 `--out` 改）。
+- 不带参数时 `Ctrl+C` 退出；带 `--file` 时是文件模式，跑完就结束。
+- 纯 PowerShell 里想直接跑核心链路也可以：`.\.venv\Scripts\python.exe pipeline.py …`
+  （参数全走 `pipeline.py` 自己的默认值，跟 `config.toml` 无关）。
+
+> `vt-gui.cmd` 也能带参数跑（`vt-gui.cmd doctor`），但它是 cmd 脚本，
+> 输出按 cmd 的代码页（cp936）编码，被 PowerShell 管道接住时可能乱码 ——
+> 命令行的事还是用 `vt-cli.ps1`。
 
 ## 命令行参数速查
 
@@ -234,7 +272,8 @@ Invoke-WebRequest -Uri https://hf-mirror.com/csukuangfj/vad/resolve/main/silero_
 voice-trans/
   pipeline.py             # 核心链路(也能直接命令行跑)
   model_paths.py          # 模型/运行时文件的路径规则(pipeline.py 和 vt/ 共用)
-  run.ps1                 # 按本机常用参数起实时链路(带残留 crispasr 提示)
+  vt-cli.ps1              # 命令行前台入口(参数跟界面共用 config.toml)
+  vt-gui.cmd              # 双击打开图形界面(不留黑窗口)
   vt/                     # 小工具: 图形界面 / 预检 / 配置
     gui.py                #   界面(Tk)
     session.py            #   子进程生命周期(起停 pipeline.py)
@@ -242,7 +281,6 @@ voice-trans/
     config.py doctor.py llamactl.py clipboard.py tray.py
     assets/vt.ico         #   窗口 + 托盘图标
     assets/alert.wav      #   提示音素材
-  vt.cmd                  # 双击打开图形界面(不留黑窗口)
   ARCHITECTURE.md         # 分层与依赖关系(改代码前扫一眼)
   requirements.txt
   config.example.toml     # 配置示例(复制成 config.toml 再改)
@@ -568,7 +606,7 @@ $env:VT_MT_BACKEND='llama'   # 想测 opus 就设成 opus
 - **TTS 非引擎级流式**：sherpa Piper 每块一次性回调；当前靠标点分块降首音，单短句首音≈总合成时间。
 - **opus-mt 质量一般**：口语/术语/长句会飘；GPU 路线（`--mt-backend llama`）质量更好，但记得关思考模式。
 - **barge-in 无淡出**：打断时直接 abort，可能有轻微爆音。
-- **残留的 crispasr 进程**：每个 server 约占 1.4GB 显存，异常退出可能留下残余，表现为 CUDA OOM / `[WinError 10054]`。`run.ps1` 启动时会打印残留 PID，清理用 `.\tools\kill_crispasr.ps1`（手动确认，不自动杀）。
+- **残留的 crispasr 进程**：每个 server 约占 1.4GB 显存，异常退出可能留下残余，表现为 CUDA OOM / `[WinError 10054]`。`vt-cli.ps1` 启动时会打印残留 PID，清理用 `.\tools\kill_crispasr.ps1`（手动确认，不自动杀）。
 - **界面侧的小限制**：中英对照列表跨轮次保留、没有「清空」按钮（要清得重开工具）；日志窗口的大小不记忆；分隔线位置记的是像素（改了窗口大小会按比例重新分配）。
 
 ## 版本坑
