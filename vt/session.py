@@ -1,0 +1,203 @@
+"""子进程会话: 把 poc.py 起起来, 收它的输出, 干净地停掉。
+
+为什么单独一层: 进程生命周期跟界面没关系(不需要 tkinter), 拆出来才能
+不建窗口就单测它。
+
+跨进程契约(和 poc.py 的约定, 改一边要改另一边):
+- 命令行参数: 见 vt/config.py 的 build_args / args_to_cli
+- 事件文件: --event-file, 一行一个 JSON(见 vt/events.py)
+- 日志文本: "[mic]" 表示初始化完了(之后停止不用久等)
+"""
+import os
+import queue
+import signal
+import subprocess
+import tempfile
+import threading
+import time
+
+from . import config as cfgmod
+from . import events as eventsmod
+
+READY_PREFIX = "[mic]"      # poc.py 打印它 = 模型/ASR 都起来了
+
+
+def wait_for(proc, seconds, pump=None):
+    """等子进程退出; 期间调 pump(界面层用它刷窗口, 不然界面会僵住几十秒)。"""
+    end = time.time() + seconds
+    while time.time() < end:
+        if proc.poll() is not None:
+            return True
+        if pump is not None:
+            try:
+                pump()
+            except Exception:
+                pass
+        time.sleep(0.05)
+    return proc.poll() is not None
+
+
+class Session:
+    """一次运行 = 一个 poc.py 子进程。"""
+
+    def __init__(self, root=None, log=None):
+        self.root = root or cfgmod.ROOT
+        self.log = log or (lambda text, tag=None: None)
+        self.proc = None
+        self.stop_file = None
+        self.event_path = None
+        self.events = eventsmod.EventReader()
+        self.lines = queue.Queue()
+        self.ready = False            # 初始化完了(停止不用久等)
+        self.exit_code = None
+        self._exit_pending = False
+
+    # ------------------------------------------------------------------ 起
+    def start(self, cfg):
+        """按配置起一个 poc.py; 起不来抛 OSError。"""
+        ns = cfgmod.build_args(cfg)
+        argv = [cfgmod.python_exe(), "-u", os.path.join(self.root, "poc.py")] \
+            + cfgmod.args_to_cli(ns)[1:]
+        env = os.environ.copy()
+        env["PYTHONIOENCODING"] = "utf-8"
+        env["PYTHONUNBUFFERED"] = "1"
+        # 停止信号文件: poc.py 看到它出现就走正常清理路径
+        self.stop_file = os.path.join(tempfile.gettempdir(),
+                                      f"vt_stop_{os.getpid()}_{int(time.time())}.flag")
+        # 事件文件: poc.py 把"这句中文/这句英文"写成 JSONL, 界面按 id 配对
+        self.event_path = os.path.join(tempfile.gettempdir(),
+                                       f"vt_events_{os.getpid()}_{int(time.time())}.jsonl")
+        for p in (self.stop_file, self.event_path):
+            try:
+                if os.path.exists(p):
+                    os.remove(p)
+            except OSError:
+                pass
+        env["VT_STOP_FILE"] = self.stop_file
+        argv += ["--event-file", self.event_path]
+        self.events.reset(self.event_path)
+        self.ready = False
+        self.exit_code = None
+        self._exit_pending = False
+        self.log("启动: " + " ".join(argv))
+        self.proc = subprocess.Popen(
+            argv, cwd=self.root, env=env,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            text=True, encoding="utf-8", errors="replace",
+            creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
+        )
+        threading.Thread(target=self._reader, daemon=True).start()
+        return self.proc
+
+    def _reader(self):
+        proc = self.proc
+        try:
+            for line in proc.stdout:
+                self.lines.put(line.rstrip("\n"))
+        except Exception:
+            pass
+        finally:
+            self.lines.put(None)      # 哨兵: 子进程的输出到头了
+
+    # ------------------------------------------------------------------ 读
+    @property
+    def running(self):
+        """子进程还在跑吗。"""
+        return self.proc is not None and self.proc.poll() is None
+
+    def read_lines(self):
+        """把这会儿攒下的输出行取走。"""
+        out = []
+        while True:
+            try:
+                item = self.lines.get_nowait()
+            except queue.Empty:
+                break
+            if item is None:
+                self.exit_code = self.proc.poll() if self.proc else None
+                self._exit_pending = True
+                break
+            if item.startswith(READY_PREFIX):
+                self.ready = True
+            out.append(item)
+        return out
+
+    def take_exit(self):
+        """子进程退出时取一次: 返回 (退出码, 是否退出了); 没退就 (None, False)。"""
+        if not self._exit_pending:
+            return None, False
+        self._exit_pending = False
+        return self.exit_code, True
+
+    def read_events(self):
+        """这会儿新出来的结构化事件(见 vt/events.py)。"""
+        return self.events.read()
+
+    # ------------------------------------------------------------------ 停
+    def stop(self, pump=None):
+        """停掉子进程: 停止信号文件 -> CTRL_BREAK -> terminate -> kill。
+
+        pump: 等的过程中调一下(界面层刷窗口用), 不然界面会僵住几十秒。
+        """
+        proc = self.proc
+        stop_file = self.stop_file
+        if not proc or proc.poll() is not None:
+            self._drop_stop_file()
+            return
+        self.log("停止中 …", "warn")
+        # 启动阶段(model/ASR 还在加载, 十几秒)停止要多等: poc.py 得先加载完
+        # 才会去看停止信号, 之后才能走正常清理
+        wait = 5 if self.ready else 25
+        try:
+            # 1) 优雅: 写停止信号文件, 让 poc.py 走 finally 清理(收 crispasr/声卡)
+            if stop_file:
+                try:
+                    with open(stop_file, "w") as f:
+                        f.write("stop")
+                except OSError as e:
+                    self.log(f"写停止信号失败: {e}", "warn")
+            if not self.ready:
+                self.log(f"还在初始化, 等它加载完再停(最多 {wait}s)" % wait, "warn")
+            if wait_for(proc, wait, pump):
+                self.log(f"已退出 (code={proc.returncode})")
+                return
+            # 2) 兜底: CTRL_BREAK, 再不行 terminate / kill
+            self.log(f"没在 {wait}s 内退出, 发 CTRL_BREAK", "warn")
+            try:
+                proc.send_signal(signal.CTRL_BREAK_EVENT)
+            except (OSError, ValueError):
+                pass
+            if wait_for(proc, 3, pump):
+                self.log(f"已退出 (code={proc.returncode})")
+                return
+            self.log("还是没退, 强制结束", "warn")
+            try:
+                proc.terminate()
+            except OSError:
+                pass
+            if not wait_for(proc, 3, pump):
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+        finally:
+            self._drop_stop_file()
+
+    def _drop_stop_file(self):
+        if self.stop_file:
+            try:
+                os.remove(self.stop_file)
+            except OSError:
+                pass
+            self.stop_file = None
+
+    # ------------------------------------------------------------------ 收尾
+    def cleanup(self):
+        """子进程退了就没人写事件文件了, 收掉。"""
+        if self.event_path:
+            try:
+                os.remove(self.event_path)
+            except OSError:
+                pass
+            self.event_path = None
+        self.events.close()

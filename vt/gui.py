@@ -1,5 +1,12 @@
 """vt 的图形界面: 一个窗口管住"选参数 -> 启停 -> 看日志"。
 
+这一层只管界面(Tk 控件 + 事件绑定), 别的都在下面:
+- 进程生命周期: vt/session.py(起停 poc.py, 收它的输出)
+- 结构化事件: vt/events.py(读事件文件, 按 id 配中英)
+- 中英对照模型: vt/pairs.py
+- 日志缓冲: vt/logbuf.py
+- 配置/预检: vt/config.py, vt/doctor.py
+
 实现要点:
 - 核心链路不动: 界面只是拼出 poc.py 的命令行, 用子进程跑(音频/声卡/模型都在那边,
   崩了也不拖死窗口), 日志实时读回来显示。
@@ -7,22 +14,18 @@
   所以先温和停, 几秒不退再 terminate/kill 兜底。
 - 配置(设备/后端/参数)落盘到 config.toml, 下次打开沿用上次。
 """
-import json
 import os
-import queue
 import re
-import signal
-import subprocess
 import sys
-import tempfile
-import threading
-import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 from . import clipboard as clipmod
 from . import config as cfgmod
 from . import doctor as doc
+from . import logbuf as logbufmod
+from . import pairs as pairsmod
+from . import session as sessionmod
 
 try:                      # 托盘只在 Windows 上有; 其它平台直接没有这个功能
     from . import tray as traymod
@@ -64,29 +67,20 @@ class App:
         self.config_path = config_path or cfgmod.CONFIG_PATH
         self.cfg, self.cfg_note = cfgmod.load_config(self.config_path)
         self.vars = {}
-        self.proc = None
-        self.stop_file = None
-        self._ready = False
         self._suspend = False        # 程序化改变量时不要触发自动保存
         self._autosave_job = None
         self._quitting = False
         self._quit_started = False   # 退出流程已经在跑(别再来一遍)
         self._stopping = False       # 停止流程已经在跑
         self.tray = None
-        self.log_q = queue.Queue()
-        self.log_hist = []          # 全部日志行 [(文本, 标签)], 窗口关掉也不丢
-        self.log_flushed = 0        # 已经刷进日志窗口的行数
+        # 下面三样是"模型层"(vt/logbuf.py, vt/pairs.py, vt/session.py),
+        # 这里只负责把它们的样子画到窗口上
+        self.logbuf = logbufmod.LogBuffer()   # 日志历史(窗口关着也不丢)
+        self.pair_model = pairsmod.PairStore()   # 中英对照(按句子 id 配对)
+        self.session = sessionmod.Session(log=self._log)   # poc.py 子进程
         self.log = None             # 日志窗口里的 Text(窗口没开时是 None)
         self.log_win = None         # 日志窗口(Toplevel)
         self.pairs = None             # 中英对照(Text, 自己按宽度折行)
-        # 按 tag 名存英文文本(复制用): tag 名带轮次, 上一轮的行也还能点开复制
-        self._pair_en = {}           # 英文行的 tag 名 -> 英文文本
-        self._pair_tag = {}          # poc 的句子 id -> 英文行的 tag 名
-        self._pair_zh_tag = {}       # poc 的句子 id -> 中文行的 tag 名
-        self._pair_epoch = 0         # 第几轮运行(多轮的行 id 要不撞)
-        self.event_path = None      # 子进程写事件的文件
-        self._evt_pos = 0           # 事件文件读到哪了
-        self._evt_buf = b""         # 半行(等下一段读完)
         self._evt_err_shown = False  # 事件读失败只报一次
         self._hint_job = None       # 提示文字的复位定时器
 
@@ -647,7 +641,7 @@ class App:
 
     # ------------------------------------------------------------------ 运行
     def start(self):
-        if self.proc and self.proc.poll() is None:
+        if self.session.running:
             messagebox.showinfo("运行中", "已经在跑了")
             return
         cfg = self.collect()
@@ -667,136 +661,33 @@ class App:
                                  "\n".join(f"{c.name}: {c.detail}\n-> {c.hint}" for c in bad))
             return
 
-        ns = cfgmod.build_args(cfg)
-        argv = [cfgmod.python_exe(), "-u", os.path.join(ROOT, "poc.py")] + cfgmod.args_to_cli(ns)[1:]
-        env = os.environ.copy()
-        env["PYTHONIOENCODING"] = "utf-8"
-        env["PYTHONUNBUFFERED"] = "1"
-        # 停止信号文件: poc.py 看到它出现就走正常清理路径
-        self.stop_file = os.path.join(tempfile.gettempdir(),
-                                      f"vt_stop_{os.getpid()}_{int(time.time())}.flag")
+        self.pair_model.new_round()   # 新一轮: 句子 id 重新从 1 开始
         try:
-            if os.path.exists(self.stop_file):
-                os.remove(self.stop_file)
-        except OSError:
-            pass
-        env["VT_STOP_FILE"] = self.stop_file
-        # 事件文件: poc.py 把"这句中文/这句英文"写成 JSONL, 界面按 id 配对
-        self.event_path = os.path.join(tempfile.gettempdir(),
-                                       f"vt_events_{os.getpid()}_{int(time.time())}.jsonl")
-        try:
-            if os.path.exists(self.event_path):
-                os.remove(self.event_path)
-        except OSError:
-            pass
-        self._evt_pos = 0
-        self._evt_buf = b""
-        self._pair_epoch += 1
-        self._pair_tag = {}          # 句子 id 重新从 1 开始
-        self._pair_zh_tag = {}
-        # _pair_en 不清: 上一轮的行还留在列表里, 得还能点开复制
-        argv += ["--event-file", self.event_path]
-        self._ready = False
-        self._log("启动: " + " ".join(argv))
-        try:
-            self.proc = subprocess.Popen(
-                argv, cwd=ROOT, env=env,
-                stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                text=True, encoding="utf-8", errors="replace",
-                creationflags=subprocess.CREATE_NEW_PROCESS_GROUP,
-            )
+            self.session.start(cfg)
         except OSError as e:
             self._log(f"启动失败: {e}", "err")
             messagebox.showerror("启动失败", str(e))
             return
         self._set_status("运行中", "#1a7f37")
-        threading.Thread(target=self._reader, daemon=True).start()
 
-    def _reader(self):
-        proc = self.proc
+    def _pump_ui(self):
+        """停止子进程时喂给会话层的回调: 等的过程中界面别僵住。"""
         try:
-            for line in proc.stdout:
-                self.log_q.put(line.rstrip("\n"))
-        except Exception:
+            self.root.update()
+        except tk.TclError:
             pass
-        finally:
-            self.log_q.put(None)
-
-    def _wait_proc(self, proc, seconds):
-        """等子进程退出; 期间照样刷界面(不然窗口会僵住几十秒不能动)。"""
-        end = time.time() + seconds
-        while time.time() < end:
-            if proc.poll() is not None:
-                return True
-            try:
-                self.root.update()
-            except tk.TclError:
-                return proc.poll() is not None
-            time.sleep(0.05)
-        return proc.poll() is not None
 
     def stop(self):
         if self._stopping:
             return                      # 已经在停了, 别再来一遍
-        proc = self.proc
-        stop_file = self.stop_file
-        if not proc or proc.poll() is not None:
-            self._set_status("空闲", "gray")
-            if stop_file:
-                try:
-                    os.remove(stop_file)
-                except OSError:
-                    pass
-                self.stop_file = None
-            return
         self._stopping = True
-        self._log("停止中 …", "warn")
-        # 启动阶段(model/ASR 还在加载, 十几秒)停止要多等: poc.py 得先加载完
-        # 才会去看停止信号, 之后才能走正常清理
-        wait = 5 if self._ready else 25
         try:
-            # 1) 优雅: 写停止信号文件, 让 poc.py 走 finally 清理(收 crispasr/声卡)
-            if stop_file:
-                try:
-                    with open(stop_file, "w") as f:
-                        f.write("stop")
-                except OSError as e:
-                    self._log(f"写停止信号失败: {e}", "warn")
-            if not self._ready:
-                self._log("还在初始化, 等它加载完再停(最多 %ds)" % wait, "warn")
-            if self._wait_proc(proc, wait):
-                self._set_status("空闲", "gray")
-                self._log(f"已退出 (code={proc.returncode})")
-                return
-            # 2) 兜底: CTRL_BREAK, 再不行 terminate / kill
-            self._log(f"没在 {wait}s 内退出, 发 CTRL_BREAK", "warn")
-            try:
-                proc.send_signal(signal.CTRL_BREAK_EVENT)
-            except (OSError, ValueError):
-                pass
-            if self._wait_proc(proc, 3):
-                self._set_status("空闲", "gray")
-                self._log(f"已退出 (code={proc.returncode})")
-                return
-            self._log("还是没退, 强制结束", "warn")
-            try:
-                proc.terminate()
-            except OSError:
-                pass
-            if not self._wait_proc(proc, 3):
-                try:
-                    proc.kill()
-                except OSError:
-                    pass
-            self._set_status("空闲", "gray")
+            # 进程怎么停(停止信号文件 -> CTRL_BREAK -> terminate/kill)在会话层,
+            # 界面层只管把状态摆对
+            self.session.stop(pump=self._pump_ui)
         finally:
             self._stopping = False
-            if stop_file:
-                try:
-                    os.remove(stop_file)
-                except OSError:
-                    pass
-                self.stop_file = None
+        self._set_status("空闲", "gray")
 
     def on_close(self):
         """关窗口: 有托盘就收进托盘(继续跑), 没有就真退出。"""
@@ -837,7 +728,7 @@ class App:
         if cmd == traymod.CMD_OPEN:
             self._restore_window()
         elif cmd == traymod.CMD_TOGGLE:
-            if self.proc and self.proc.poll() is None:
+            if self.session.running:
                 self.stop()
             else:
                 self.start()
@@ -878,7 +769,7 @@ class App:
 
         任何一步出错都还是要关掉窗口, 并且不能把子进程留在后台跑着。
         """
-        running = self.proc is not None and self.proc.poll() is None
+        running = self.session.running
         if self._quit_started:
             return                      # 退出流程已经在跑, 别再来一遍
         self._quit_started = True
@@ -901,12 +792,13 @@ class App:
                 except Exception as e:
                     self._log(f"停止时出错: {e}", "err")
                     try:
-                        self.proc.kill()
+                        if self.session.proc is not None:
+                            self.session.proc.kill()
                     except Exception:
                         pass
         finally:
             self._quitting = True
-            self._cleanup_event_file()
+            self.session.cleanup()
             try:
                 self._save_window_state()   # 记下窗体大小和分隔线位置
             except Exception as e:
@@ -922,14 +814,10 @@ class App:
         self.status_lamp.configure(foreground=color)
 
     def _log(self, text, tag=None):
-        self.log_hist.append((text, tag))
-        if len(self.log_hist) > 5000:
-            del self.log_hist[:1000]
-            self.log_flushed = max(0, self.log_flushed - 1000)
+        self.logbuf.add(text, tag)
 
     def clear_log(self):
-        self.log_hist = []
-        self.log_flushed = 0
+        self.logbuf.clear()
         if self.log is not None:
             # 日志框刷过之后是 disabled 的, 直接 delete 会抛 TclError(按钮等于没用)
             self.log.configure(state="normal")
@@ -970,7 +858,7 @@ class App:
         win.protocol("WM_DELETE_WINDOW", self._close_log_window)
         self.log_win = win
         self.log = text
-        self.log_flushed = 0
+        self.logbuf.flushed = 0
         self._flush_log()      # 把历史补上(窗口之前关着的时候也有内容)
 
     def _close_log_window(self):
@@ -985,13 +873,14 @@ class App:
     def _flush_log(self):
         if self.log is None:
             return
-        if self.log_flushed >= len(self.log_hist):
+        pending = self.logbuf.pending()
+        if not pending:
             return
         self.log.configure(state="normal")
-        for text, tag in self.log_hist[self.log_flushed:]:
+        for text, tag in pending:
             if text:
                 self.log.insert("end", text + "\n", tag or ())
-        self.log_flushed = len(self.log_hist)
+        self.logbuf.mark_flushed()
         self.log.see("end")
         self.log.configure(state="disabled")
 
@@ -1012,7 +901,7 @@ class App:
             tag = self._pair_tag_at(index)
         if tag is None:
             return
-        text = self._pair_en.get(tag, "")
+        text = self.pair_model.text_for_tag(tag)
         if not text:
             return              # 还没翻译出来(占位行), 不复制
         if clipmod.copy_to_clipboard(text, self.root):
@@ -1039,45 +928,20 @@ class App:
         self.pairs.insert("end", text, tags)
         self.pairs.insert("end", "\n")
 
-    def _pairs_add(self, uid, zh, en=""):
-        """新增一句: 中文一行 + 英文一行(英文没到先占位)。"""
-        if uid in self._pair_tag:
-            # 已经有这条了(英文先到): 只补没补上的那部分, 别把已有的英文冲掉
-            if zh:
-                self._pairs_set_zh(uid, zh)
-            if en:
-                self._pairs_set_en(uid, en)
-            return
-        xtag = f"x{self._pair_epoch}_{uid}"
-        ztag = f"z{self._pair_epoch}_{uid}"
-        self._pair_tag[uid] = xtag
-        self._pair_zh_tag[uid] = ztag
-        self._pair_en[xtag] = en
+    def _pairs_block(self, e):
+        """新加一条: 空行 + 中文一行 + 英文一行(英文没到先占位)。
+
+        e 是 vt/pairs.py 的 Entry —— 配对逻辑在那儿, 这里只管画出来。
+        """
+        text = e.err if e.err else (e.en or "翻译中…")
+        tags = ("en", e.xtag) if not e.err else ("en", e.xtag, "err")
 
         def ins():
             self._pairs_line("")                  # 条目之间空一行
-            self._pairs_line(zh or "", ("zh", ztag))
-            self._pairs_line(en or "翻译中…", ("en", xtag))
+            self._pairs_line(e.zh or "", ("zh", e.ztag))
+            self._pairs_line(text, tags)
         self._pairs_write(ins)
         self.pairs.see("end")
-
-    def _pairs_set_zh(self, uid, zh):
-        """中文回填(正常是中文先到, 这条是给"英文先到"兜底用的)。"""
-        ztag = self._pair_zh_tag.get(uid)
-        if ztag is None:
-            return
-        self._pairs_replace(ztag, zh, ("zh", ztag))
-
-    def _pairs_set_en(self, uid, en, err=None):
-        """英文回填: 找到那一行原地替换(抢话补播是同一个 id, 覆盖同一行)。"""
-        xtag = self._pair_tag.get(uid)
-        if xtag is None:
-            self._pairs_add(uid, "", en)      # 没等到中文事件, 补一条
-            return
-        self._pair_en[xtag] = en
-        text = err if err else en
-        tags = ("en", xtag) if not err else ("en", xtag, "err")
-        self._pairs_replace(xtag, text, tags)
 
     def _pairs_replace(self, tag, text, tags):
         """把带这个 tag 的那段文字换掉(原地改, 不另起一行)。"""
@@ -1109,61 +973,39 @@ class App:
         self.hint_label.configure(foreground="#57606a")
 
     # ------------------------------------------------------------------ 事件通道
-    def _drain_events(self):
-        """读子进程写的事件文件(一行一个 JSON), 把中英配对到表里。"""
-        if not self.event_path:
-            return
-        try:
-            with open(self.event_path, "rb") as f:
-                f.seek(self._evt_pos)
-                data = f.read()
-                self._evt_pos = f.tell()
-        except OSError:
-            return
-        if not data:
-            return
-        self._evt_buf += data
-        while b"\n" in self._evt_buf:
-            line, self._evt_buf = self._evt_buf.split(b"\n", 1)
-            line = line.strip()
-            if not line:
-                continue
-            try:
-                obj = json.loads(line.decode("utf-8", "replace"))
-            except ValueError:
-                continue
-            self._on_event(obj)
-
     def _on_event(self, obj):
+        """吃一条结构化事件(见 vt/events.py), 把中英配对画到表里。
+
+        配对逻辑在 vt/pairs.py(按句子 id 配), 这里只负责画。
+        """
         kind = obj.get("t")
         uid = obj.get("id")
         if uid is None:
             return
         if kind == "zh":
-            self._pairs_add(uid, obj.get("zh", ""))
+            e, is_new = self.pair_model.apply_zh(uid, obj.get("zh", ""))
+            if is_new:
+                self._pairs_block(e)
+            else:
+                # 英文先到、中文后到: 原地补上中文, 别把已有的英文冲掉
+                self._pairs_replace(e.ztag, e.zh, ("zh", e.ztag))
         elif kind == "en":
-            self._pairs_set_en(uid, obj.get("en", ""), obj.get("err"))
+            e, is_new = self.pair_model.apply_en(uid, obj.get("en", ""), obj.get("err"))
+            if is_new:
+                self._pairs_block(e)
+            else:
+                # 抢话补播是同一个 id: 原地覆盖同一行
+                text = e.err if e.err else e.en
+                tags = ("en", e.xtag) if not e.err else ("en", e.xtag, "err")
+                self._pairs_replace(e.xtag, text, tags)
 
     def _pump(self):
         """把子进程输出刷到日志框(定时调用)。"""
         if self._quitting:
             return
-        while True:
-            try:
-                item = self.log_q.get_nowait()
-            except queue.Empty:
-                break
-            if item is None:
-                code = self.proc.poll() if self.proc else None
-                self._set_status("空闲", "gray")
-                self._log(f"—— 进程退出 (code={code}) ——", "dim")
-                self.proc = None
-                break
+        for item in self.session.read_lines():
             tag = None
             low = item.lower()
-            if item.startswith("[mic]"):
-                # 过了初始化(模型/ASR 都起来了), 之后停止就不用久等
-                self._ready = True
             if "error" in low or "traceback" in low or "err " in low:
                 tag = "err"
             elif "warn" in low or "warning" in low:
@@ -1173,25 +1015,20 @@ class App:
         # 会一直挂着刷不出来, 日志框看着是空的
         self._flush_log()
         try:
-            self._drain_events()
+            for obj in self.session.read_events():
+                self._on_event(obj)
         except Exception as e:
             # 别把异常吞了(不然事件读不出来也没人知道); 只报第一次, 免得刷屏
             if not self._evt_err_shown:
                 self._evt_err_shown = True
                 self._log(f"读事件文件出错: {e}", "err")
         # 子进程退了(它的 stdout 收到 EOF), 事件文件这时候才没人写了, 可以收掉
-        if self.proc is None:
-            self._cleanup_event_file()
+        code, exited = self.session.take_exit()
+        if exited:
+            self._set_status("空闲", "gray")
+            self._log(f"—— 进程退出 (code={code}) ——", "dim")
+            self.session.cleanup()
         self.root.after(120, self._pump)
-
-    def _cleanup_event_file(self):
-        if not self.event_path:
-            return
-        try:
-            os.remove(self.event_path)
-        except OSError:
-            pass
-        self.event_path = None
 
 
 def main():

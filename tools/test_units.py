@@ -793,7 +793,7 @@ def test_gui_smoke():
         check("GUI 变量能收回配置",
               cfg["asr"]["backend"] == "sherpa" and cfg["audio"]["mic"] == 12,
               str((cfg["asr"]["backend"], cfg["audio"]["mic"])))
-        check("GUI 起来后有日志输出", len(app.log_hist) > 0)
+        check("GUI 起来后有日志输出", len(app.logbuf.rows) > 0)
         # 设备下拉框: 选了带名字的显示串, 收回来的还得是编号
         app.vars["audio.out_device"].set("56 — Voicemeeter Input (VB-Audio)")
         check("设备显示串能收回编号",
@@ -905,6 +905,111 @@ def test_gui_autosave():
             root.destroy()
         except Exception:
             pass
+
+
+def test_layer_no_tkinter():
+    """会话层不能碰 tkinter: 碰了就只能建着窗口才测得了。"""
+    for name in ("session.py", "events.py", "pairs.py", "logbuf.py"):
+        src = io.open(os.path.join(ROOT, "vt", name), encoding="utf-8").read()
+        imported = ("import tkinter" in src or "from tkinter" in src)
+        check(f"{name} 不依赖 tkinter", not imported)
+
+
+def test_event_reader():
+    """事件文件是增量读的: 半行先留着, 读完一整行才吐出来。"""
+    from vt import events as eventsmod
+    tmp = tempfile.mkdtemp()
+    path = os.path.join(tmp, "ev.jsonl")
+    r = eventsmod.EventReader(path)
+    check("文件还没建出来时读到空表", r.read() == [])
+    with io.open(path, "w", encoding="utf-8") as f:
+        f.write('{"t":"zh","id":1,"zh":"你好"}\n{"t":"en","id":1,"en":"Hel')
+    got = r.read()
+    check("读到完整的那一行", len(got) == 1 and got[0]["zh"] == "你好", str(got))
+    check("半行先不吐出来", all(o.get("t") != "en" for o in got), str(got))
+    with io.open(path, "a", encoding="utf-8") as f:
+        f.write('lo"}\n')
+    got = r.read()
+    check("剩下的半行接上后能读出来", len(got) == 1 and got[0]["en"] == "Hello", str(got))
+    check("读完了再读是空的", r.read() == [])
+    with io.open(path, "a", encoding="utf-8") as f:
+        f.write("坏行不是 json\n")
+    check("坏行被跳过(不会把界面搞崩)", r.read() == [])
+
+
+def test_pair_store():
+    """中英配对: 按 id 配; 补播覆盖同一句; 新一轮 id 从头开始也不撞。"""
+    from vt import pairs as pairsmod
+    m = pairsmod.PairStore()
+    e, is_new = m.apply_zh(1, "你好")
+    check("中文事件建了一条", is_new and e.zh == "你好")
+    e2, is_new = m.apply_en(1, "Hello")
+    check("同一个 id 的英文算同一条", not is_new and e2 is e)
+    check("英文存下来了", m.text_for_tag(e.xtag) == "Hello")
+    e3, is_new = m.apply_en(1, "Hello again")
+    check("补播覆盖同一句", not is_new and m.text_for_tag(e.xtag) == "Hello again")
+    e4, is_new = m.apply_en(2, "Second")
+    check("没等到中文的英文也建一条", is_new and e4.zh == "")
+
+    old_tag = e.xtag
+    m.new_round()               # 新一轮: 句子 id 又从 1 开始
+    e5, is_new = m.apply_zh(1, "新一轮")
+    check("新一轮的 id 不会撞上上一轮", is_new and e5.xtag != old_tag,
+          f"{e5.xtag} == {old_tag}")
+    check("上一轮的英文还能复制", m.text_for_tag(old_tag) == "Hello again",
+          m.text_for_tag(old_tag))
+
+
+def test_config_defaults_match_poc():
+    """配置里的默认值必须和 poc.py 的 argparse 默认值一致。
+
+    这两边是各写各的(界面要能改默认值, poc.py 要能独立跑), 以前靠注释提醒
+    人肉同步, 漏改的话界面默认值和实际跑起来的不一样, 很难自己发现。
+    这条用例把两边对着看。
+
+    有意不一样的两项(不算错):
+      - alert_wav: 配置里给了默认路径, poc.py 默认 None(不给就不放提示音);
+        配置里 alert_enabled 默认是关的, 所以不影响。
+      - alert_delay: 配置里 1.0 秒, poc.py 0.0 秒(同上, 只在开了提示音时用)。
+    """
+    from vt import config as cfgmod
+    ns = poc.build_parser().parse_args([])
+    d = cfgmod.DEFAULTS
+
+    def norm(v):
+        # TOML 里没有 null: 空值一律存成 "", 读回来还原成 None
+        return None if v == "" else v
+
+    same = [
+        ("asr.backend", d["asr"]["backend"], ns.asr_backend),
+        ("asr.endpoint_silence", d["asr"]["endpoint_silence"], ns.endpoint_silence),
+        ("asr.endpoint_rule1", d["asr"]["endpoint_rule1"], ns.endpoint_rule1),
+        ("asr.max_utt_secs", d["asr"]["max_utt_secs"], ns.max_utt_secs),
+        ("asr.vad_threshold", d["asr"]["vad_threshold"], ns.vad_threshold),
+        ("asr.mic_gate_rms", d["asr"]["mic_gate_rms"], ns.mic_gate_rms),
+        ("asr.threads", d["asr"]["threads"], ns.threads),
+        ("asr.firered.model", d["asr"]["firered"]["model"], ns.firered_model),
+        ("asr.firered.exe", norm(d["asr"]["firered"]["exe"]), ns.firered_exe),
+        ("asr.firered.mode", d["asr"]["firered"]["mode"], ns.firered_mode),
+        ("asr.firered.url", norm(d["asr"]["firered"]["url"]), ns.firered_url),
+        ("mt.backend", d["mt"]["backend"], ns.mt_backend),
+        ("mt.llama_url", d["mt"]["llama_url"], ns.llama_url),
+        ("mt.llama_timeout", d["mt"]["llama_timeout"], ns.llama_timeout),
+        ("mt.mode", d["mt"]["mode"], ns.mt_mode),
+        ("mt.max_tokens", d["mt"]["max_tokens"], ns.mt_max_tokens),
+        ("mt.thinking", d["mt"]["thinking"], ns.mt_thinking),
+        ("audio.mic", d["audio"]["mic"], ns.mic),
+        ("audio.out_device", d["audio"]["out_device"], ns.out_device),
+        ("audio.barge_in", d["audio"]["barge_in"], ns.barge_in),
+        ("audio.barge_rms", d["audio"]["barge_rms"], ns.barge_rms),
+    ]
+    bad = [(name, a, b) for name, a, b in same if a != b]
+    check("配置默认值和 poc.py 的默认值一致", not bad, str(bad))
+
+    # 音色目录: 配置里是相对仓库根的路径, poc.py 里是绝对路径, 对齐后再比
+    check("tts.model_dir 默认值一致",
+          cfgmod.resolve_path(d["tts"]["model_dir"]) == ns.tts_model_dir,
+          f"{cfgmod.resolve_path(d['tts']['model_dir'])} != {ns.tts_model_dir}")
 
 
 def test_no_console_window():
@@ -1203,7 +1308,7 @@ def test_gui_pairs_table():
         check("翻译为空时写明原因", "翻译为空" in txt, repr(txt))
 
         # 点英文那行 = 复制到剪贴板
-        tag1 = app._pair_tag.get(1)
+        tag1 = app.pair_model.entries[1].xtag
         rng = app.pairs.tag_ranges(tag1) if tag1 else ()
         check("英文行有 tag 范围", bool(rng), str(rng))
         if rng:
@@ -1246,7 +1351,7 @@ def test_gui_pairs_table():
         app._on_event({"t": "zh", "id": 3, "zh": "今天天气不错"})
         app._on_event({"t": "en", "id": 3, "en": long_en})
         root.update()
-        rng3 = app.pairs.tag_ranges(app._pair_tag[3])
+        rng3 = app.pairs.tag_ranges(app.pair_model.entries[3].xtag)
         first = app.pairs.bbox(rng3[0]) if rng3 else None
         last = app.pairs.bbox(str(rng3[1]) + "-1c") if rng3 else None
         check("超长英文会折行(首尾不在同一显示行)",
@@ -1263,9 +1368,7 @@ def test_gui_pairs_table():
                   repr((_clip_get(root) or "")[:40]))
 
         # 跑完一轮再点「开始」: 上一轮的英文还得能点开复制
-        app._pair_epoch += 1
-        app._pair_tag = {}
-        app._pair_zh_tag = {}
+        app.pair_model.new_round()
         root.update()
         old_rng = app.pairs.tag_ranges(tag1) if tag1 else ()
         if old_rng:
@@ -1336,6 +1439,7 @@ def test_gui_stop_keeps_ui_alive():
     try:
         sys.path.insert(0, os.path.join(ROOT, "vt"))
         from vt import gui
+        from vt import session as sessionmod
         app = gui.App(root, config_path=os.path.join(tempfile.mkdtemp(), "config.toml"),
                       with_tray=False)
         ticks = []
@@ -1349,7 +1453,8 @@ def test_gui_stop_keeps_ui_alive():
                 self.n += 1
                 return None if self.n < 10 else 0
 
-        app._wait_proc(FakeProc(), 3)
+        # 等子进程的时候要能刷界面(不然窗口会僵住几十秒不能动)
+        sessionmod.wait_for(FakeProc(), 3, pump=app._pump_ui)
         root.update()
         check("等子进程的时候界面还在刷新", len(ticks) > 0, str(ticks))
     finally:
@@ -1529,7 +1634,7 @@ def test_quit_button():
         buttons["清空日志"].invoke()
         check("「清空日志」能清空日志框",
               not (app.log and app.log.get("1.0", "end").strip()))
-        check("「清空日志」也清了历史缓冲", len(app.log_hist) == 0, str(len(app.log_hist)))
+        check("「清空日志」也清了历史缓冲", len(app.logbuf.rows) == 0, str(len(app.logbuf.rows)))
 
     if "退出" not in buttons:
         root.destroy()
@@ -1590,6 +1695,10 @@ def main():
         test_gui_window_state,
         test_gui_bad_config,
         test_gui_stop_keeps_ui_alive,
+        test_config_defaults_match_poc,
+        test_layer_no_tkinter,
+        test_event_reader,
+        test_pair_store,
         test_no_console_window,
         test_icon_asset,
         test_quit_button,      # 会销毁 Tk root, 放最后
