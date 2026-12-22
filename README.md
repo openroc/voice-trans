@@ -112,6 +112,12 @@ $env:HF_ENDPOINT = "https://hf-mirror.com"
 > FireRed 的 GGUF 仓库还有 `firered-asr2-aed-q4_k.gguf`（918 MB，量化更小、质量略降）。
 > MT 也可换 `ggml-org/Qwen3-4B-GGUF` 的 `Qwen3-4B-Q4_K_M.gguf`。
 
+`fetch_models.ps1 -Gpu` 把它们放到 `models\fireRed\`、`models\mt-gguf\`、
+`tools\llama-b12541-bin-win-cuda-12.4-x64\`，crispasr 解到 `tools\crispasr\` 下
+（目录名见下）。**FireRed GGUF 和 MT GGUF 的实际路径要填回配置**
+（界面「ASR」页的「GGUF 模型」，以及 `config.toml` 里的 `asr.firered.model` /
+`llama_server.exe` / `llama_server.model`）。
+
 **crispasr 解压后的目录名要对**（`model_paths.find_firered_exe` 按这几个路径找）：
 
 ```text

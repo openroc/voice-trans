@@ -87,10 +87,12 @@ Get-Remote "$HF/openbmb/MiniCPM5-2B-GGUF/resolve/main/MiniCPM5-2B-Q4_K_M.gguf" `
           "$root\models\mt-gguf\MiniCPM5-2B-Q4_K_M.gguf"
 
 # llama-server 预编译包(CUDA 12.4, 带 sm_61, 1080 能跑)
+# 这个 zip 里是平铺的文件(没有顶层目录), 所以解到自己的一个文件夹里
+$llamaDir = "$root\tools\llama-b12541-bin-win-cuda-12.4-x64"
 $llamaZip = "$root\tools\llama-b12541-bin-win-cuda-12.4-x64.zip"
 Get-Remote "https://github.com/ggml-org/llama.cpp/releases/download/b12541/llama-b12541-bin-win-cuda-12.4-x64.zip" $llamaZip
-if (-not (Test-Path "$root\tools\llama-b12541-bin-win-cuda-12.4-x64")) {
-  Expand-Archive -Path $llamaZip -DestinationPath "$root\tools" -Force
+if (-not (Test-Path "$llamaDir\llama-server.exe")) {
+  Expand-Archive -Path $llamaZip -DestinationPath $llamaDir -Force
 }
 
 # crispasr 运行时(FireRed 推理)
