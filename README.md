@@ -1,6 +1,6 @@
-# 中文语音 -> 英文语音（最小 PoC）
+# 中文语音 → 英文语音（本地实时翻译）
 
-本目录是一个**端到端可运行**的最小实现：
+对着麦克风说中文，停顿后听到英文。整条链路跑在本机（识别 / 翻译 / 合成都在本地，不联网）。
 
 ```text
 麦克风/文件
@@ -11,88 +11,151 @@
    -> 播放/存 wav
 ```
 
-默认全 CPU；翻译后端可切到本地 `llama.cpp` GPU（见下文）。
+两种用法：
 
-## 目录
+- **图形界面**（日常用）：双击 `vt.cmd`。一个窗口管住「选参数 → 启停 → 看日志」，
+  右边是**中英对照表**（点英文那行就复制到剪贴板）。见 [界面 vt](#界面-vt)。
+- **命令行**（脚本 / 调试用）：`python pipeline.py --asr-backend firered --mt-backend llama …`。
+  `pipeline.py` 始终能单独跑，不依赖界面。
 
-```text
-voice-trans/
-  poc.py                 # 主链路(也可以直接命令行跑)
-  model_paths.py         # 模型/运行时文件的路径规则(poc.py 和 vt/ 共用)
-  vt/                    # 小工具: 图形界面 / 预检 / 配置
-  vt.cmd                 # 双击打开图形界面
-  ARCHITECTURE.md        # 分层与依赖关系(改代码前扫一眼)
-  config.example.toml    # 配置示例(复制成 config.toml 再改)
-  models/
-    asr/                 # encoder.int8.onnx, decoder.int8.onnx, tokens.txt
-    mt/                  # opus-mt-zh-en
-    vad/silero_vad.onnx  # firered 后端切句用
-    tts/vits-piper-en_US-lessac-medium/
-  .venv/
-```
+本机实测（GTX 1080 + MiniCPM5-2B Q4_K_M）：实时模式从「停口」到「听见英文」约 **3.2~3.5s**，
+其中端点等待 1.2s 是最大的一块。详见 [分环节延时评估](#分环节延时评估)。
 
-## 小工具 vt（图形界面）
+代码怎么分层、谁依赖谁、界面和 `pipeline.py` 之间有哪些约定，见 [ARCHITECTURE.md](ARCHITECTURE.md)。
 
-不想记一串命令行参数的话，用 `vt`：一个窗口管住「选参数 → 启停 → 看日志」。
-主界面右边是**中英对照表**（点英文那格就复制到剪贴板），日志在单独的窗口里看。
+## 导航
+
+- [快速开始](#快速开始) · [界面 vt](#界面-vt) · [命令行参数速查](#命令行参数速查) · [文件结构](#文件结构)
+- [实时模式行为](#实时模式行为) · [ASR 后端](#asr-后端) · [GPU 翻译方案](#gpu-翻译方案)
+- [输出到虚拟麦克风](#输出到虚拟麦克风)
+- [实测数据](#实测数据) · [分环节延时评估](#分环节延时评估)
+- [已知限制](#已知限制) · [版本坑](#版本坑)
+
+## 快速开始
 
 ```powershell
-# 双击 vt.cmd, 或
+# 0) 环境(一次性)
+uv venv .venv --python 3.12
+uv pip install -r requirements.txt
+
+# 1) 预检: 模型 / 设备 / llama-server / 残留进程, 有问题它会告诉你怎么修
+.venv\Scripts\python.exe -m vt doctor
+
+# 2) 图形界面(日常用这个; 双击 vt.cmd 也一样)
 .venv\Scripts\python.exe -m vt gui
 
-# 命令行形态
-.venv\Scripts\python.exe -m vt doctor          # 预检: 模型/设备/llama/残留进程
-.venv\Scripts\python.exe -m vt run             # 按配置跑实时链路
-.venv\Scripts\python.exe -m vt file x.wav      # 按配置跑文件模式
-.venv\Scripts\python.exe -m vt devices         # 列出音频设备
+# 3) 纯命令行: 对麦克风说中文, 停顿后听英文
+.venv\Scripts\python.exe pipeline.py
+
+# 4) 离线单元测试(不需要 GPU / 麦克风 / llama-server)
+.venv\Scripts\python.exe tools\test_units.py
 ```
 
+想先跑通又不想动麦克风，用文件模式：
+
+```powershell
+.venv\Scripts\python.exe pipeline.py --file models\asr\test_wavs_1.wav --out out.wav
+```
+
+输出长这样：
+
+```text
+[ASR ] '...'   (xx ms)
+[MT  ] '...'   (xx ms)
+[TTS ] x.xxs audio @ 22050Hz   (chunks N, first xx ms, total xx ms)
+```
+
+其它常用命令：
+
+```powershell
+# 只加载模型自检(不碰麦克风): 确认 ASR/翻译/TTS 三件套都能起来
+.venv\Scripts\python.exe pipeline.py --check
+
+# 查设备编号(虚拟声卡/虚拟麦克风会出现在这里)
+.venv\Scripts\python.exe pipeline.py --list-devices
+
+# 戴耳机时才允许开口打断播报
+.venv\Scripts\python.exe pipeline.py --barge-in --endpoint-silence 1.2
+
+# 换 FireRed 后端(更准, 需先下载 VAD 模型)
+Invoke-WebRequest -Uri https://hf-mirror.com/csukuangfj/vad/resolve/main/silero_vad.onnx `
+  -OutFile models\vad\silero_vad.onnx
+.venv\Scripts\python.exe pipeline.py --asr-backend firered
+```
+
+默认是**全 CPU**（sherpa 识别 + opus-mt 翻译）；想要更准、更快就切到 GPU 路线
+（`--asr-backend firered` + `--mt-backend llama`），见下面「ASR 后端」「GPU 翻译方案」。
+
+> `tools\test_units.py` 覆盖切句边界、转写重试、CSV 延时字段、TTS 告警、界面逻辑等，
+> 改完代码先跑它。
+
+## 界面 vt
+
+不想记一串命令行参数的话用 `vt`：一个窗口管住「选参数 → 启停 → 看日志」，
+主界面右边是**中英对照表**（点英文那行就复制到剪贴板），日志在单独的窗口里看。
+
+### 启动
+
+```powershell
+# 双击 vt.cmd(不留黑色控制台窗口), 或
+.venv\Scripts\python.exe -m vt gui
+```
+
+| 命令 | 作用 |
+|---|---|
+| `python -m vt gui` | 打开图形界面 |
+| `python -m vt doctor` | 预检：模型 / 设备 / llama / 残留进程 |
+| `python -m vt run` | 按配置跑实时链路 |
+| `python -m vt file x.wav` | 按配置跑文件模式 |
+| `python -m vt devices` | 列出音频设备 |
+
 > `vt.cmd` 也能在 cmd 里跑（`vt.cmd doctor`），但它的输出按 cmd 的代码页（cp936）编码，
-> 被 PowerShell 管道接住时可能显示乱码——在 PowerShell 里直接用 `python -m vt ...` 就行。
+> 被 PowerShell 管道接住时可能显示乱码 —— 在 PowerShell 里直接用 `python -m vt ...` 就行。
 
-> 双击 `vt.cmd` 只弹界面，不留黑色控制台窗口。这是靠 `vt/launcher.py` 用
-> `CREATE_NO_WINDOW` 拉起 GUI 做到的——**不能**改回 `start .venv\Scripts\pythonw.exe`：
-> 那个 `pythonw.exe` 是 uv 的转发器，PE 子系统其实是「控制台」而不是 GUI，
-> `start` 它会分配一个可见控制台，黑窗口会一直挂到界面退出。
+### 常用操作
 
-窗口里能切 ASR/翻译后端、麦克风与输出设备（下拉选，带设备名，也能手填编号）、
-端点参数、TTS 音色，改完点「保存配置」，下次打开沿用上次。核心链路仍是 `poc.py`
-（界面只是拼命令 + 起子进程 + 收日志），所以 `poc.py` 依然可以单独跑，`run.ps1` 也照旧。
+| 想干什么 | 怎么做 |
+|---|---|
+| 换识别引擎 | 「ASR」页切 sherpa（CPU）/ firered（GPU，更准） |
+| 换翻译后端 | 「翻译」页切 opus（CPU）/ llama（GPU） |
+| 换麦克风 / 输出设备 | 「音频 / TTS」页下拉选（带设备名），也能手填编号；「刷新设备」重新枚举 |
+| 换英文音色 | 「音频 / TTS」页改音色目录 |
+| 播英文前放提示音 | 「音频 / TTS」页勾上，空档秒数自己填 |
+| 开始 / 停止 | 顶部工具栏「▶ 开始」/「■ 停止」 |
+| 看运行日志 | 顶部工具栏「查看日志」（独立窗口） |
+| 查环境（模型/设备/llama） | 顶部工具栏「Doctor」；「启动 llama-server」用它拉服务 |
+| 手动存 / 重读配置 | 顶部工具栏「保存配置」/「重新加载」（平时改一下会自动存） |
+| **彻底退出程序** | 顶部工具栏「退出」（关窗口 X 只是收进托盘，链路还在跑） |
 
-代码怎么分层、谁依赖谁、界面和 `poc.py` 之间有哪些约定，见 [ARCHITECTURE.md](ARCHITECTURE.md)。
+### 行为细节
 
-- **配置**：`config.toml`（本机文件，不入库；示例见 `config.example.toml`）。优先级：界面上的值 > `config.toml` > 程序默认值。
-  界面上改一下（约 0.8s 后）就自动存盘，不用手动点「保存配置」；值没实质变化时不会重写文件。
+- **配置**：`config.toml`（本机文件，不入库；示例见 `config.example.toml`）。优先级：
+  界面上的值 > `config.toml` > 程序默认值。界面上改一下（约 0.8s 后）就自动存盘，
+  不用手动点「保存配置」；值没实质变化时不会重写文件。
 - **Doctor**：检查依赖、模型文件、设备编号、llama-server、残留 crispasr、端口占用；
-  「启动 llama-server」按钮会用 WMI 拉起服务（避开 job object 连带清理，见下文「GPU 翻译方案」）。
-- **停止**：界面点停止会写一个停止信号文件，`poc.py` 看到后走正常的清理路径（收掉 crispasr、释放声卡），
-  实测运行阶段 0.7s 内干净退出；启动阶段（模型还在加载）要多等它加载完，最长 25s。
-  只有在它不响应时才会退回强杀。
+  「启动 llama-server」按钮会用 WMI 拉起服务（避开 job object 连带清理，见「GPU 翻译方案」）。
+  预检只查文件、不加载模型，几秒就出结果。
+- **停止**：界面点停止会写一个停止信号文件，`pipeline.py` 看到后走正常的清理路径
+  （收掉 crispasr、释放声卡），实测运行阶段 0.7s 内干净退出；启动阶段（模型还在加载）
+  要多等它加载完，最长 25s。只有在它不响应时才会退回强杀。
 - **退出**：关窗口（X）只是收进托盘，链路继续跑；要结束整个程序点界面右上角的
   「退出」按钮（或托盘右键菜单里的「退出」）。它走的是和「停止」一样的干净路径：
-  先写停止信号文件让 `poc.py` 自己收尾（收 crispasr、释放声卡），再收掉托盘图标、销毁窗口。
-- **托盘**：关窗口不是退出，而是收进系统托盘（实时链路继续跑）。托盘图标右键有
-  「打开界面 / 开始·停止 / 退出」，**要真正退出得点界面上的「退出」或托盘菜单里的「退出」**。
-  托盘用 `ctypes` 直接调 Win32 实现（`Shell_NotifyIcon` + message-only 窗口），不引第三方依赖。
-  > 坑：设了 `NOTIFYICON_VERSION_4` 之后，shell 发来的事件码在 `LOWORD(lParam)`、
-  > 图标 ID 在 `HIWORD(lParam)`，右键发的还是 `WM_CONTEXTMENU` 而不是 `WM_RBUTTONUP`。
-  > 按 `lparam == WM_LBUTTONUP` 精确比对永远匹配不上 —— 表现就是「点托盘图标没反应」。
-  > 见 `vt/tray.py` 的 `_classify()`。
-- **图标**：托盘和窗口标题栏用的是仓库里的 `vt/assets/vt.ico`（自己画的圆角蓝底麦克风）。
-  改样式的话编辑 `tools/make_icon.py` 再跑一次即可（纯 stdlib 手搓 PNG/ICO，不引 Pillow）。
+  先写停止信号文件让 `pipeline.py` 自己收尾（收 crispasr、释放声卡），再收掉托盘图标、销毁窗口。
+- **托盘**：托盘图标右键有「打开界面 / 开始·停止 / 退出」，**要真正退出得点界面上的
+  「退出」或托盘菜单里的「退出」**。托盘用 `ctypes` 直接调 Win32 实现
+  （`Shell_NotifyIcon` + message-only 窗口），不引第三方依赖。
 - **中英对照**（主界面右侧）：每说一句话就多一条，中文一行、英文一行（蓝色）。
   **点英文那行 = 把那句英文复制到系统剪贴板**（走 Win32 `CF_UNICODETEXT`，
   界面关掉内容还在；复制成功右上角会闪一下「已复制」）。
   英文太长会**自动折行**显示，不会被截断；翻译还没出来时那行先显示「翻译中…」，
   翻译失败（空译文）时显示原因并标红。
-  列表跨轮次保留：重新点「开始」之后，上一轮的句子还在列表里，也照样能点开复制。
-  - 配对不是靠日志文本猜的：`poc.py` 另开一条结构化事件通道
+  列表跨轮次保留：重新点「开始」之后，上一轮的句子还在列表里，也照样能点开复制
+  （目前没有「清空」按钮，要清得重开工具）。
+  - 配对不是靠日志文本猜的：`pipeline.py` 另开一条结构化事件通道
     （`--event-file <path>`，一行一个 JSON），界面按句子的 id 配对。
     抢话补播会让同一句中文出现两次英文，空译文又会少一条英文，
     只看日志文本配一定错位。
   - 事件文件跟人看的日志（stdout / 日志文件）完全分开，机器可读的行不混进日志。
-  > 坑：这里用的是 `tk.Text` 而不是 `ttk.Treeview`：Treeview 的行高是全局的，
-  > 一句长英文会把每一行都撑高（也没法只给某一行换行），折行显示做不了。
 - **窗口大小会记住**：退出时把窗体的大小/位置和左右分隔线的位置写进 `config.toml`
   的 `[ui]` 段，下次启动自动恢复（左侧配置和右侧中英对照会按上次的窗体大小排布）。
   - 位置跑到别的屏幕/分辨率上去了就只保留大小，窗口不会开在看不见的地方。
@@ -102,8 +165,6 @@ voice-trans/
 - **日志**（按钮打开独立窗口）：顶部工具栏点「查看日志」弹出日志窗口，
   关掉再点还会把之前的内容补回来（最多留 5000 行）。
   「清空日志」清空窗口内容。日志同时照旧落盘（`run.log_file` / `--log-file`）。
-  > 坑：日志框刷过之后是 `disabled` 状态的，直接 `delete` 会抛 `TclError`，
-  > 得先 `state="normal"` 再删（见 `vt/gui.py` 的 `clear_log`）。
 - **提示音**（可选，默认关）：在「音频 / TTS」里勾上「播英文语音之前放提示音」，
   就能在英文语音出来之前先放一声提示音，中间那段空档（默认 1 秒）自己填。
   素材默认用仓库里的 `vt/assets/alert.wav`，也可以换成别的 wav（会按输出声卡的
@@ -111,50 +172,94 @@ voice-trans/
   等空档的时候照样能抢话/停止，不会卡住。
   - 提示音是在**第一块英文音频就绪的那一刻**插进去的，所以原来统计的
     ASR/MT/TTS 延时口径不变，只是英文真正出声晚了「提示音 + 空档」这么久。
-  - 单独跑 `poc.py` 也可以：`--alert-wav vt/assets/alert.wav --alert-delay 1.0`。
+  - 单独跑 `pipeline.py` 也可以：`--alert-wav vt/assets/alert.wav --alert-delay 1.0`。
+- **图标**：托盘和窗口标题栏用的是仓库里的 `vt/assets/vt.ico`（自己画的圆角蓝底麦克风）。
+  改样式的话编辑 `tools/make_icon.py` 再跑一次即可（纯 stdlib 手搓 PNG/ICO，不引 Pillow）。
 
-## 快速验证
+### 实现备注（别踩的坑）
 
-```powershell
-# 0) 环境
-uv venv .venv --python 3.12
-uv pip install -r requirements.txt
+- 双击 `vt.cmd` 只弹界面、不留黑色控制台窗口：靠 `vt/launcher.py` 用 `CREATE_NO_WINDOW`
+  拉起 GUI —— **不能**改回 `start .venv\Scripts\pythonw.exe`，那个 `pythonw.exe` 是 uv 的
+  转发器，PE 子系统其实是「控制台」而不是 GUI，`start` 它会分配一个可见控制台，
+  黑窗口会一直挂到界面退出。
+- 其它实现上的坑（托盘事件码、`tk.Text` 折行、日志框的 `disabled` 状态等）记在
+  [ARCHITECTURE.md](ARCHITECTURE.md) 里。
 
-# 1) 只加载模型, 确认三件套都能起来
-.venv\Scripts\python.exe poc.py --check
+## 命令行参数速查
 
-# 2) 文件模式: 不碰麦克风
-.venv\Scripts\python.exe poc.py --file models\asr\test_wavs_1.wav --out out.wav
+`pipeline.py` 的参数（图形界面也是拼这些参数去起子进程的）：
 
-# 3) 实时: 对麦克风说中文, 停顿后听英文
-.venv\Scripts\python.exe poc.py
+| 参数 | 默认 | 说明 |
+|---|---|---|
+| `--file <wav>` / `--out <wav>` | — / `out.wav` | 文件模式：输入 wav、输出 wav |
+| `--mic N` / `--out-device N` | 系统默认 | 输入 / 输出设备编号（`--list-devices` 查） |
+| `--barge-in` | 关 | 播报时允许开口打断（**必须戴耳机**） |
+| `--barge-rms N` | 0.012 | 抢话能量阈值，越大越不敏感 |
+| `--endpoint-silence N` | 1.0 | 判句停顿秒数，越大越不容易截尾字 |
+| `--endpoint-rule1 N` | 2.4 | 仅 sherpa：端点规则 `rule1` 的地板秒数，一般别动 |
+| `--max-utt-secs N` | 不限 | 仅 firered server：连续说话超过该秒数强制切句 |
+| `--vad-threshold N` | 0.5 | 仅 firered server：Silero VAD 语音阈值，底噪大调 0.6~0.8 |
+| `--mic-gate-rms N` | 0（关） | 输入能量门，低于该值的帧按静音喂给 ASR |
+| `--asr-backend sherpa\|firered` | `sherpa` | 识别后端，见「ASR 后端」 |
+| `--firered-model <path>` | `H:\Models\models\firered-asr2-aed-q8_0.gguf` | FireRed ASR GGUF 路径 |
+| `--firered-exe <path>` | 自动找 | crispasr.exe 路径 |
+| `--firered-mode server\|stream` | `server` | FireRed 推理方式 |
+| `--firered-url <addr>` | 自己拉起 | 复用已运行的 crispasr server |
+| `--firered-timeout N` / `--firered-retries N` | 30 / 2 | 向 crispasr server 发请求的超时秒数 / 重试次数 |
+| `--threads N` | 8 | ASR 线程数 |
+| `--mt-backend opus\|llama` | `opus` | 翻译后端，见「GPU 翻译方案」 |
+| `--llama-url <addr>` | `http://127.0.0.1:8090` | llama.cpp 的 OpenAI 兼容地址 |
+| `--llama-timeout N` | 30 | 单次请求超时秒数 |
+| `--mt-mode completion\|chat` | `completion` | 裸补全（不会把中文问句当指令回答）/ chat 接口 |
+| `--mt-max-tokens N` | 256 | 译文最大 token 数，防止模型跑飞 |
+| `--mt-thinking` | 关 | 保留模型思考模式（慢 10 倍，别在实时链路里开） |
+| `--tts-model-dir <dir>` | `models/tts/vits-piper-en_US-lessac-medium` | Piper 音色目录 |
+| `--alert-wav <wav>` | 无 | 播英文语音之前先放的提示音 |
+| `--alert-delay N` | 0 | 提示音到英文之间的空档秒数（只在有 `--alert-wav` 时有效） |
+| `--latency-csv <path>` | 不写 | 把每句的分段延时写成 CSV |
+| `--log-file <path>` | 不写 | 把运行日志同时写进文件（追加写） |
+| `--event-file <path>` | 不写 | 界面用的结构化事件 JSONL（界面靠它配中英，别手工用） |
+| `--list-devices` / `--check` | — | 列出音频设备 / 只加载模型自检 |
 
-# 3b) 戴耳机时才允许开口打断播报
-.venv\Scripts\python.exe poc.py --barge-in --endpoint-silence 1.2
+参数的实际效果和调参经验见下面的 [实时模式行为](#实时模式行为)、
+[ASR 后端](#asr-后端)、[GPU 翻译方案](#gpu-翻译方案)。
 
-# 3c) 看设备编号(虚拟声卡/虚拟麦克风会出现在这里)
-.venv\Scripts\python.exe poc.py --list-devices
+> 表里的默认值是 `pipeline.py` 的。界面（`config.toml`）有两处故意不一样：`alert_wav`
+> 默认给了素材路径、`alert_delay` 默认 1.0 秒 —— 但提示音默认是**关**的，不影响行为。
+> 两边默认值由单测 `test_config_defaults_match_poc` 对着看，漏改会红。
 
-# 3d) 用 FireRed 后端(更准, 需先下载 VAD 模型)
-Invoke-WebRequest -Uri https://hf-mirror.com/csukuangfj/vad/resolve/main/silero_vad.onnx `
-  -OutFile models\vad\silero_vad.onnx
-.venv\Scripts\python.exe poc.py --asr-backend firered
-
-# 4) 离线单元测试(不需要 GPU/麦克风/llama-server)
-.venv\Scripts\python.exe tools\test_units.py
-
-# 5) 不想记参数就用图形界面(见上面「小工具 vt」)
-.venv\Scripts\python.exe -m vt doctor
-```
-
-`tools\test_units.py` 覆盖切句边界、转写重试、CSV 延时字段、TTS 告警等逻辑，改完代码先跑它。
-
-`--file` 模式会打印：
+## 文件结构
 
 ```text
-[ASR ] '...'   (xx ms)
-[MT  ] '...'   (xx ms)
-[TTS ] x.xxs audio @ 22050Hz   (chunks N, first xx ms, total xx ms)
+voice-trans/
+  pipeline.py             # 核心链路(也能直接命令行跑)
+  model_paths.py          # 模型/运行时文件的路径规则(pipeline.py 和 vt/ 共用)
+  run.ps1                 # 按本机常用参数起实时链路(带残留 crispasr 提示)
+  vt/                     # 小工具: 图形界面 / 预检 / 配置
+    gui.py                #   界面(Tk)
+    session.py            #   子进程生命周期(起停 pipeline.py)
+    events.py pairs.py logbuf.py   # 事件读取 / 中英配对 / 日志缓冲
+    config.py doctor.py llamactl.py clipboard.py tray.py
+    assets/vt.ico         #   窗口 + 托盘图标
+    assets/alert.wav      #   提示音素材
+  vt.cmd                  # 双击打开图形界面(不留黑窗口)
+  ARCHITECTURE.md         # 分层与依赖关系(改代码前扫一眼)
+  requirements.txt
+  config.example.toml     # 配置示例(复制成 config.toml 再改)
+  models/
+    asr/                  # encoder.int8.onnx, decoder.int8.onnx, tokens.txt
+    mt/                   # opus-mt-zh-en
+    vad/silero_vad.onnx   # firered 后端切句用
+    tts/vits-piper-en_US-lessac-medium/   # 女声(默认)
+    tts/vits-piper-en_US-ryan-medium/     # 男声(本机在用)
+  tools/
+    test_units.py         # 离线单元测试
+    bench_*.py            # 跑分脚本(延时/收句延迟)
+    check_mt_behavior.py  # 翻译行为回归(会不会"回答问题")
+    make_icon.py          # 生成 vt.ico
+    build_cuda.bat        # 编译 CrispASR 的 CUDA 版
+    kill_crispasr.ps1     # 清理残留的 crispasr 进程
+  .venv/
 ```
 
 ## 实时模式行为
@@ -190,24 +295,24 @@ FireRedASR2-AED 是**整段（非流式）** AED 模型：没有增量解码，�
 
 CrispASR 的 `--stream` 模式每 `--stream-step` 毫秒就把"当前这整句"重跑一次 encoder+decoder —— 工作量是 **O(n²)**。所以句子越长越慢：5s 音频收句要 3–5s，30s 的句子会更离谱。
 
-本 PoC 改成：
+现在改成：
 
 ```text
 麦克风 -> 本地 Silero VAD 切句 -> 每句 POST 一次 /v1/audio/transcriptions -> 整句一次解码
 ```
 
 整句只解码一次，耗时随长度**线性**增长（约 120ms/秒音频，5s 音频 ≈ 0.9s），没有平方项。
-`poc.py` 会自己拉起一个 `crispasr --server` 子进程（模型常驻，不用反复加载），句子的 HTTP 解码放在后台线程，不阻塞麦克风采集。
+`pipeline.py` 会自己拉起一个 `crispasr --server` 子进程（模型常驻，不用反复加载），句子的 HTTP 解码放在后台线程，不阻塞麦克风采集。
 端口是"先占后放"拿到的，极小概率被别人抢走，此时会自动换一个端口重试（最多 3 次；模型坏了之类的永久错误会直接报错，不浪费时间重试）；server 的日志追加写在 `tools\firered_server.log`。
 
 选项：
 
 - `--firered-mode server`（默认）：上面的方案。
 - `--firered-mode stream`：老的 `--stream --stream-json` 子进程路径，留作对照/兜底。
-- `--firered-url http://127.0.0.1:8199`：复用已经在跑的 crispasr server（此时 PoC 不会自己拉起，也不会关掉它）。
+- `--firered-url http://127.0.0.1:8199`：复用已经在跑的 crispasr server（此时程序不会自己拉起，也不会关掉它）。
 
 ```powershell
-.venv\Scripts\python.exe poc.py --asr-backend firered --file models\asr\test_wavs_1.wav --out out.wav
+.venv\Scripts\python.exe pipeline.py --asr-backend firered --file models\asr\test_wavs_1.wav --out out.wav
 ```
 
 注意：**标准 llama.cpp 不支持 `firered-asr` 架构**（会报 `unknown model architecture`），必须用 CrispASR runtime。本地已准备：
@@ -228,7 +333,7 @@ cmd /c tools\build_cuda.bat
 > `tools\build_cuda.bat` 里的路径是写死的（`H:\code\voice-trans\tools\crispasr-src`），换目录要改；
 > 还需要 VS2022 BuildTools + CUDA 12.6 + Ninja。
 
-## GPU 翻译方案（GTX 1080 / sm_61）
+## GPU 翻译方案
 
 这台卡是 Pascal（sm_61, 8GB），不要走 vLLM/PyTorch CUDA 翻译栈；用 `llama.cpp` 最稳。
 
@@ -247,8 +352,8 @@ cmake --build llama.cpp/build --config Release -j --target llama-server llama-cl
   -m .\models\mt-gguf\<model>.gguf `
   -ngl 99 -c 1024 --port 8090 --host 127.0.0.1
 
-# 4) 切换 PoC 翻译后端
-.venv\Scripts\python.exe poc.py --mt-backend llama --llama-url http://127.0.0.1:8090
+# 4) 切换翻译后端
+.venv\Scripts\python.exe pipeline.py --mt-backend llama --llama-url http://127.0.0.1:8090
 ```
 
 > **让 llama-server 活过后台任务/脚本的清理**：用 `Start-Process` 或 `&` 起的进程会被父级
@@ -267,14 +372,14 @@ cmake --build llama.cpp/build --config Release -j --target llama-server llama-cl
 可用 `--mt-backend opus`（默认，CPU）随时切回。`--check` 也支持：
 
 ```powershell
-.venv\Scripts\python.exe poc.py --mt-backend llama --check
+.venv\Scripts\python.exe pipeline.py --mt-backend llama --check
 ```
 
 > **一定要关掉模型的"思考(reasoning)"模式。**
 > MiniCPM5 / Qwen3 这类模型默认会先吐一长串思考再给译文，实测 **142~349 token / 5~13s**；
 > 关掉后只要 **13 token / 0.5s**，快 10 倍。而且思考期间 GPU 被占满，同卡上的 FireRed
 > 解码会被拖到十几秒（实测整条链路第二句要等 24s）。
-> PoC 默认发 `chat_template_kwargs: {"enable_thinking": false}`；确实需要思考时加 `--mt-thinking`。
+> 程序默认发 `chat_template_kwargs: {"enable_thinking": false}`；确实需要思考时加 `--mt-thinking`。
 
 > **更坑的一个：模型会"回答问题"而不是翻译。**
 > 走 chat 接口时模型会进入"助手"人格，把中文里的问句/祈使句当成对自己的指令：
@@ -285,7 +390,7 @@ cmake --build llama.cpp/build --config Release -j --target llama-server llama-cl
 > | 今天天气怎么样？ | `I don't have access to real-time weather information.` | `What's the weather like today?` |
 > | 你叫什么名字？ | `I'm a MiniCPM series model...` | `What is your name?` |
 >
-> 原因：chat template 把用户输入当"消息"，模型就按对话去回。**PoC 默认改走裸 `/completion`**
+> 原因：chat template 把用户输入当"消息"，模型就按对话去回。**默认改走裸 `/completion`**
 > （不走 chat template，模型只做"补全"），实测 7 类句子 × 3 次全部译对：
 >
 > ```text
@@ -297,7 +402,7 @@ cmake --build llama.cpp/build --config Release -j --target llama-server llama-cl
 > 换正确性优先。服务不是 llama.cpp（没有 `/completion`）时会自动退回 chat 模式。
 >
 > **空译文会重试**：模型偶尔啥也不吐（先输出 `\n\n` 正好撞上停止词 `\n\n`，`content` 就是空的），
-> 或者干脆把中文原样抄回来。这时 PoC 会重试（换一次采样），还不行就用 chat 模式兜一把，
+> 或者干脆把中文原样抄回来。这时程序会重试（换一次采样），还不行就用 chat 模式兜一把，
 > 最后都不行就报错打日志 —— **不会静默把这句丢掉**（丢了就是"说了半天没反应"）。
 > 实测：`真的这里讲的是英语吗` 这种句子的空返回率约 50%，加了重试后 10/10 都能翻出来。
 >
@@ -322,7 +427,7 @@ cmake --build llama.cpp/build --config Release -j --target llama-server llama-cl
 
 | 参数 | 默认 | 说明 |
 |---|---|---|
-| `--llama-url` | `http://127.0.0.1:8090` | llama.cpp 的 OpenAI 兼容地址。**直连后端端口更快**：本机 8080 是代理，多一跳约 50~200ms，还可能偶发 502（PoC 最多请求 3 次，502/503/504 会自动重试），所以默认指向直连的 8090 |
+| `--llama-url` | `http://127.0.0.1:8090` | llama.cpp 的 OpenAI 兼容地址。**直连后端端口更快**：本机 8080 是代理，多一跳约 50~200ms，还可能偶发 502（程序最多请求 3 次，502/503/504 会自动重试），所以默认指向直连的 8090 |
 | `--mt-mode completion\|chat` | `completion` | 用裸 `/completion`（不会把中文问句当指令回答）/ OpenAI chat 接口 |
 | `--mt-max-tokens` | 256 | 译文最大 token 数，防止模型跑飞把整条链路堵住 |
 | `--mt-thinking` | 关 | 打开模型自带的思考模式（慢 10 倍，别在实时链路里开；只对 chat 模式有效） |
@@ -331,22 +436,23 @@ cmake --build llama.cpp/build --config Release -j --target llama-server llama-cl
 MT 耗时 ≈ **输出 token 数 ÷ 25 token/s**（本机 MiniCPM5-2B Q4_K_M 在 1080 上的速度），
 所以译文越长越慢；想更快可以换更小的模型。
 
-## 输出到“虚拟麦克风”（给其它程序当英语输入）
+## 输出到虚拟麦克风
 
-程序不能凭空创建系统麦克风，需要装虚拟音频驱动（例如免费 VB-CABLE）：
+给别的程序当英语输入用（比如给翻译软件、语音助手喂英文）。程序不能凭空创建系统麦克风，
+需要装虚拟音频驱动（例如免费 VB-CABLE）：
 
 1. 安装 VB-CABLE（需管理员，可能重启）。它会提供：
    - `CABLE Input`：**播放端**，本程序往这里写英文音频；
    - `CABLE Output`：**录音端**，其它程序把它选成麦克风。
-2. `poc.py --list-devices` 找到 `CABLE Input` 的编号。
-3. `.venv\Scripts\python.exe poc.py --out-device <编号>`
+2. `pipeline.py --list-devices` 找到 `CABLE Input` 的编号。
+3. `.venv\Scripts\python.exe pipeline.py --out-device <编号>`
 4. 其它程序里麦克风选 `CABLE Output`。
 
 注意：`--out-device` 指向虚拟声卡后你自己听不到（除非用 VoiceMeeter 做监听）。输出采样率不是固定的 22050Hz：程序会先按**目标设备的默认采样率**（VoiceMeeter/虚拟声卡通常是 48000Hz）打开输出流，把 TTS 的 22050Hz 音频重采样过去；设备不接受时再依次尝试 48k/44.1k/22.05k(TTS 自身)/24k/16k。
 
-## 实测（本机 GTX 1080 / 2×E5-2680v2，CPU）
+## 实测数据
 
-文件模式，5.1s 中文音频：
+本机环境：GTX 1080 / 2×E5-2680v2（CPU）。文件模式，5.1s 中文音频：
 
 ```text
 [ASR ] '这这是第一种第二种叫呃…always o s 什么意思啊'   (241ms)
@@ -399,7 +505,7 @@ FireRed ASR 后端（同一段 5.1s 音频，server 模式）：
 
 ## 分环节延时评估
 
-链路每一环都会累加到"用户说完话 → 听见英文"的体验里。PoC 把**每句**的分段延时打出来，
+链路每一环都会累加到"用户说完话 → 听见英文"的体验里。程序把**每句**的分段延时打出来，
 并可用 `--latency-csv <path>` 存成 CSV 做事后统计：
 
 ```text
@@ -463,6 +569,7 @@ $env:VT_MT_BACKEND='llama'   # 想测 opus 就设成 opus
 - **opus-mt 质量一般**：口语/术语/长句会飘；GPU 路线（`--mt-backend llama`）质量更好，但记得关思考模式。
 - **barge-in 无淡出**：打断时直接 abort，可能有轻微爆音。
 - **残留的 crispasr 进程**：每个 server 约占 1.4GB 显存，异常退出可能留下残余，表现为 CUDA OOM / `[WinError 10054]`。`run.ps1` 启动时会打印残留 PID，清理用 `.\tools\kill_crispasr.ps1`（手动确认，不自动杀）。
+- **界面侧的小限制**：中英对照列表跨轮次保留、没有「清空」按钮（要清得重开工具）；日志窗口的大小不记忆；分隔线位置记的是像素（改了窗口大小会按比例重新分配）。
 
 ## 版本坑
 
