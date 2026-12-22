@@ -18,8 +18,10 @@
 ```text
 voice-trans/
   poc.py                 # 主链路(也可以直接命令行跑)
+  model_paths.py         # 模型/运行时文件的路径规则(poc.py 和 vt/ 共用)
   vt/                    # 小工具: 图形界面 / 预检 / 配置
   vt.cmd                 # 双击打开图形界面
+  ARCHITECTURE.md        # 分层与依赖关系(改代码前扫一眼)
   config.example.toml    # 配置示例(复制成 config.toml 再改)
   models/
     asr/                 # encoder.int8.onnx, decoder.int8.onnx, tokens.txt
@@ -56,6 +58,8 @@ voice-trans/
 窗口里能切 ASR/翻译后端、麦克风与输出设备（下拉选，带设备名，也能手填编号）、
 端点参数、TTS 音色，改完点「保存配置」，下次打开沿用上次。核心链路仍是 `poc.py`
 （界面只是拼命令 + 起子进程 + 收日志），所以 `poc.py` 依然可以单独跑，`run.ps1` 也照旧。
+
+代码怎么分层、谁依赖谁、界面和 `poc.py` 之间有哪些约定，见 [ARCHITECTURE.md](ARCHITECTURE.md)。
 
 - **配置**：`config.toml`（本机文件，不入库；示例见 `config.example.toml`）。优先级：界面上的值 > `config.toml` > 程序默认值。
   界面上改一下（约 0.8s 后）就自动存盘，不用手动点「保存配置」；值没实质变化时不会重写文件。
