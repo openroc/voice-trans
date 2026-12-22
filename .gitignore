@@ -7,6 +7,8 @@ __pycache__/
 models/
 tools/crispasr/
 tools/crispasr-src/
+tools/llama-b*/
+tools/*.zip
 
 # 运行时产物
 out*.wav

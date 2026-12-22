@@ -65,7 +65,7 @@ def check_asr_files(cfg):
         missing = [p for p in need if not os.path.isfile(p)]
         if missing:
             return Check(ERROR, "sherpa 模型", "缺: " + ", ".join(missing),
-                        "放到 models/asr/ 下")
+                        "放到 models/asr/ 下, 或跑 .\\tools\\fetch_models.ps1")
         return Check(OK, "sherpa 模型", "tokens/encoder/decoder 都在")
 
     # firered
@@ -77,7 +77,9 @@ def check_asr_files(cfg):
         exe = model_paths.find_firered_exe(cfgmod.resolve_path(a["firered"]["exe"]) or None)
     except FileNotFoundError as e:
         return Check(ERROR, "crispasr", str(e),
-                    "编译 CUDA 版(README「ASR 后端」有步骤)或在界面指定 --firered-exe")
+                    "跑 .\\tools\\fetch_models.ps1 -Gpu 下预编译版, "
+                    "或编译 CUDA 版(README「ASR 后端」有步骤), "
+                    "或在界面指定 --firered-exe")
     detail = f"{os.path.basename(model)} / {os.path.basename(exe)}"
     if a["firered"]["mode"] == "server" and not a["firered"]["url"]:
         vad = model_paths.VAD_MODEL
@@ -92,7 +94,7 @@ def check_tts(cfg):
     d = cfgmod.resolve_path(cfg["tts"]["model_dir"])
     if not os.path.isdir(d):
         return Check(ERROR, "TTS 模型", f"目录不存在: {d}",
-                    "在界面里改成实际音色目录")
+                    "跑 .\\tools\\fetch_models.ps1, 或在界面里改成实际音色目录")
     try:
         onnx = model_paths.find_tts_onnx(d)
     except Exception as e:

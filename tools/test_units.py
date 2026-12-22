@@ -1185,6 +1185,17 @@ def test_entry_scripts():
     check("vt cli-args 给出关键参数",
           "--asr-backend" in argv and "--mt-backend" in argv, str(argv[:8]))
 
+    # 下载脚本: 仓库里要有, 且里面写的是"上游真实地址"(不是本机绝对路径)
+    fetch_ps1 = os.path.join(ROOT, "tools", "fetch_models.ps1")
+    check("下载脚本在仓库里", os.path.isfile(fetch_ps1), fetch_ps1)
+    if os.path.isfile(fetch_ps1):
+        text = open(fetch_ps1, "rb").read().decode("utf-8-sig")
+        for kw in ("hf-mirror.com", "sherpa-onnx-streaming-paraformer-bilingual-zh-en",
+                   "opus-mt-zh-en", "vits-piper-en_US-lessac-medium", "silero_vad.onnx",
+                   "crispasr-windows-x86_64-cuda126-non-cuda.zip"):
+            check(f"下载脚本里有 {kw}", kw in text)
+        check("下载脚本不含本机绝对路径", "H:\\Models" not in text)
+
 
 def test_icon_asset():
     """托盘/窗口图标得在仓库里, 且是合法 ICO(多尺寸 + PNG 数据)"""
