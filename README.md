@@ -25,6 +25,16 @@
 
 代码怎么分层、谁依赖谁、界面和 `pipeline.py` 之间有哪些约定，见 [ARCHITECTURE.md](ARCHITECTURE.md)。
 
+<p align="center">
+  <img src="screenshots/Screenshot-vt-0.jpg" width="720" alt="vt 主界面：左边参数页签（ASR / 翻译 / 音频 / TTS），右边中英对照">
+  <br><sub>主界面：左边是参数页签，右边是中英对照（蓝色英文点一下就复制）</sub>
+</p>
+
+<p align="center">
+  <img src="screenshots/Screenshot-vt-1.jpg" width="720" alt="vt 中英对照铺满整个窗口：分隔线拖到最左侧时的样子">
+  <br><sub>分隔线拉到最左侧时，中英对照铺满整个窗口（这个位置会被记住）</sub>
+</p>
+
 ## 导航
 
 - [环境准备](#环境准备) · [快速开始](#快速开始)
@@ -198,16 +208,7 @@ Invoke-WebRequest -Uri https://hf-mirror.com/csukuangfj/vad/resolve/main/silero_
 
 不想记一串命令行参数的话用 `vt`：一个窗口管住「选参数 → 启停 → 看日志」，
 主界面右边是**中英对照表**（点英文那行就复制到剪贴板），日志在单独的窗口里看。
-
-<p align="center">
-  <img src="screenshots/Screenshot-vt-0.jpg" width="720" alt="vt 主界面：左边参数页签（ASR / 翻译 / 音频 / TTS），右边中英对照">
-  <br><sub>主界面：左边是参数页签，右边是中英对照（蓝色英文点一下就复制）</sub>
-</p>
-
-<p align="center">
-  <img src="screenshots/Screenshot-vt-1.jpg" width="720" alt="vt 中英对照铺满整个窗口：分隔线拖到最左侧时的样子">
-  <br><sub>分隔线拉到最左侧时，中英对照铺满整个窗口（这个位置会被记住）</sub>
-</p>
+（界面长这样，见本文开头。）
 
 ### 启动
 
