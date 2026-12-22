@@ -15,7 +15,7 @@ import numpy as np
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
-import poc  # noqa: E402
+import pipeline  # noqa: E402
 
 
 class Args:
@@ -41,10 +41,10 @@ def main():
     w = wave.open(wav, "rb")
     pcm = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16).astype(np.float32) / 32768.0
     # 后面接 3s 静音, 让 VAD 能收句
-    pcm = np.concatenate([pcm, np.zeros(int(3.0 * poc.SAMPLE_RATE), dtype=np.float32)])
+    pcm = np.concatenate([pcm, np.zeros(int(3.0 * pipeline.SAMPLE_RATE), dtype=np.float32)])
 
-    asr = poc.make_asr(Args(), silence=endpoint)
-    chunk = int(0.1 * poc.SAMPLE_RATE)
+    asr = pipeline.make_asr(Args(), silence=endpoint)
+    chunk = int(0.1 * pipeline.SAMPLE_RATE)
     t_feed = 0.0
     t_start = time.perf_counter()
     lat = []
@@ -52,7 +52,7 @@ def main():
     for i in range(0, len(pcm), chunk):
         piece = pcm[i : i + chunk]
         asr.accept(piece)
-        t_feed += len(piece) / poc.SAMPLE_RATE
+        t_feed += len(piece) / pipeline.SAMPLE_RATE
         if float(np.sqrt(np.mean(piece ** 2))) > 0.01:
             last_loud = t_feed
         while True:

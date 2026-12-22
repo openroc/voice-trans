@@ -1,4 +1,4 @@
-"""整条实时链路基准: 用假麦克风把 wav 灌进 poc.run_live(), 看端到端日志.
+"""整条实时链路基准: 用假麦克风把 wav 灌进 pipeline.run_live(), 看端到端日志.
 
 用法:
     python tools\\bench_live.py <wav> [server|stream] [停顿秒数]
@@ -14,7 +14,7 @@ import numpy as np
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
-import poc  # noqa: E402
+import pipeline  # noqa: E402
 
 FAKE_PCM = None
 
@@ -39,8 +39,8 @@ class FakeIn:
                 time.sleep(0.1)
             time.sleep(8)
             # Windows 下 signal.raise_signal 不能中断主线程, 直接挂 stop 事件
-            if poc.LIVE_STOP is not None:
-                poc.LIVE_STOP.set()
+            if pipeline.LIVE_STOP is not None:
+                pipeline.LIVE_STOP.set()
 
         threading.Thread(target=run, daemon=True).start()
         return self
@@ -51,15 +51,15 @@ class FakeIn:
 
 def install_fake_devices():
     """把 sounddevice 换成假麦克风(按真实速度灌 wav), 并让设备查询返回 16kHz."""
-    poc.sd.InputStream = FakeIn
-    _real_qd = poc.sd.query_devices
+    pipeline.sd.InputStream = FakeIn
+    _real_qd = pipeline.sd.query_devices
 
     def qd(dev=None, kind=None):
         if kind == "input":
             return {"default_samplerate": 16000.0, "max_input_channels": 1}
         return _real_qd(dev, kind)
 
-    poc.sd.query_devices = qd
+    pipeline.sd.query_devices = qd
 
 
 def main():
@@ -69,7 +69,7 @@ def main():
 
     w = wave.open(wav, "rb")
     pcm = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16).astype(np.float32) / 32768.0
-    pcm = np.concatenate([pcm, np.zeros(int(4.0 * poc.SAMPLE_RATE), dtype=np.float32)])
+    pcm = np.concatenate([pcm, np.zeros(int(4.0 * pipeline.SAMPLE_RATE), dtype=np.float32)])
 
     FAKE_PCM = pcm
     install_fake_devices()
@@ -105,7 +105,7 @@ def main():
     if len(sys.argv) > 4:
         Args.asr_backend = sys.argv[4]
     try:
-        poc.run_live(Args())
+        pipeline.run_live(Args())
     except KeyboardInterrupt:
         pass
 

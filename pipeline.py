@@ -1,14 +1,17 @@
 """
-最小可运行 PoC: 中文语音 -> 英文语音
+中文语音 -> 英文语音: 核心链路。
 
 流水线:
     麦克风/文件 -> 流式 ASR(sherpa-onnx paraformer) -> 中译英(opus-mt) -> 英文 TTS(vits-piper) -> 播放
 
 用法:
-    python poc.py --check                 # 只加载模型, 检查环境
-    python poc.py --list-devices          # 列出音频设备
-    python poc.py --file in.wav --out out.wav   # 文件模式, 不碰麦克风
-    python poc.py                         # 麦克风实时模式
+    python pipeline.py --check                 # 只加载模型, 检查环境
+    python pipeline.py --list-devices          # 列出音频设备
+    python pipeline.py --file in.wav --out out.wav   # 文件模式, 不碰麦克风
+    python pipeline.py                         # 麦克风实时模式
+
+这个文件是链路的全部: 图形界面(vt/)只是拼参数、起这个脚本、收它的日志,
+所以它必须能独立跑。
 """
 
 import argparse
@@ -31,7 +34,7 @@ import numpy as np
 import sherpa_onnx
 import sounddevice as sd
 
-# 模型/运行时的路径规则放在共享内核里(纯 stdlib): poc.py 和 vt/doctor.py 都要用,
+# 模型/运行时的路径规则放在共享内核里(纯 stdlib): pipeline.py 和 vt/doctor.py 都要用,
 # 免得预检为了看几个文件在不在就把 torch/transformers 拉起来。
 import model_paths
 
@@ -176,7 +179,7 @@ class StreamingAsr:
 
 # ------------------------------------------------------- ASR (FireRedASR2-AED / GGUF)
 def _find_firered_exe(explicit=None):
-    # 规则在共享内核 model_paths 里(预检也要用, 但预检不该 import poc)
+    # 规则在共享内核 model_paths 里(预检也要用, 但预检不该 import pipeline)
     return model_paths.find_firered_exe(explicit)
 
 
@@ -1095,7 +1098,7 @@ _SPLIT_RE = re.compile(r"(?<=[.!?;,，。！？；])\s*")
 
 
 def _find_tts_onnx(model_dir):
-    # 规则在共享内核 model_paths 里(预检也要用, 但预检不该 import poc)
+    # 规则在共享内核 model_paths 里(预检也要用, 但预检不该 import pipeline)
     return model_paths.find_tts_onnx(model_dir)
 
 
@@ -1420,7 +1423,7 @@ def read_wav(path):
         sr = w.getframerate()
         data = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16)
     x = data.astype(np.float32) / 32768.0
-    if sr != SAMPLE_RATE:  # 简单线性重采样, PoC 够用
+    if sr != SAMPLE_RATE:  # 简单线性重采样, 够用
         x = resample_audio(x, sr, SAMPLE_RATE)
     return x
 
@@ -1920,7 +1923,7 @@ def build_parser():
     """命令行解析器。
 
     单独拆出来是为了让 vt/config.py 的默认值能对着它校验(见 tools/test_units.py
-    里的"配置默认值和 poc.py 的默认值一致"那条用例): 两边默认值不一致的话,
+    里的"配置默认值和 pipeline.py 的默认值一致"那条用例): 两边默认值不一致的话,
     界面默认值就会和实际跑起来的不一样, 这种错很难自己发现。
     """
     ap = argparse.ArgumentParser()

@@ -1,7 +1,7 @@
-"""配置读写: config.toml <-> dict, 以及和 poc.py 参数的互转。
+"""配置读写: config.toml <-> dict, 以及和 pipeline.py 参数的互转。
 
-优先级: 命令行/界面上的值 > config.toml > poc.py 自身的默认值。
-所以没配置时行为和现在的 poc.py 完全一致。
+优先级: 命令行/界面上的值 > config.toml > pipeline.py 自身的默认值。
+所以没配置时行为和现在的 pipeline.py 完全一致。
 """
 import argparse
 import os
@@ -14,7 +14,7 @@ EXAMPLE_PATH = os.path.join(ROOT, "config.example.toml")
 
 
 # --------------------------------------------------------------------- 默认值
-# 和 poc.py 的 argparse 默认值保持一致(改 poc.py 时这里也要跟着改)
+# 和 pipeline.py 的 argparse 默认值保持一致(改 pipeline.py 时这里也要跟着改)
 DEFAULTS = {
     "asr": {
         "backend": "sherpa",
@@ -161,7 +161,7 @@ def save_config(cfg, path=CONFIG_PATH):
     return path
 
 
-# ----------------------------------------------------------- 与 poc.py 参数互转
+# ----------------------------------------------------------- 与 pipeline.py 参数互转
 def _opt_float(v):
     """配置里的可空数字: 空/None/无效 -> None."""
     if v is None:
@@ -176,7 +176,7 @@ def _opt_float(v):
 
 
 def build_args(cfg, overrides=None):
-    """配置 -> argparse.Namespace(字段和 poc.py 的参数同名)."""
+    """配置 -> argparse.Namespace(字段和 pipeline.py 的参数同名)."""
     a = cfg["asr"]
     m = cfg["mt"]
     t = cfg["tts"]
@@ -223,8 +223,8 @@ def build_args(cfg, overrides=None):
 
 
 def args_to_cli(ns):
-    """Namespace -> poc.py 命令行(只传非默认/有意义的项)."""
-    argv = ["poc.py"]
+    """Namespace -> pipeline.py 命令行(只传非默认/有意义的项)."""
+    argv = ["pipeline.py"]
     if ns.file:
         argv += ["--file", str(ns.file)]
     if ns.out:

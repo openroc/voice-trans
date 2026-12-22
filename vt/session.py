@@ -1,9 +1,9 @@
-"""子进程会话: 把 poc.py 起起来, 收它的输出, 干净地停掉。
+"""子进程会话: 把 pipeline.py 起起来, 收它的输出, 干净地停掉。
 
 为什么单独一层: 进程生命周期跟界面没关系(不需要 tkinter), 拆出来才能
 不建窗口就单测它。
 
-跨进程契约(和 poc.py 的约定, 改一边要改另一边):
+跨进程契约(和 pipeline.py 的约定, 改一边要改另一边):
 - 命令行参数: 见 vt/config.py 的 build_args / args_to_cli
 - 事件文件: --event-file, 一行一个 JSON(见 vt/events.py)
 - 日志文本: "[mic]" 表示初始化完了(之后停止不用久等)
@@ -19,7 +19,7 @@ import time
 from . import config as cfgmod
 from . import events as eventsmod
 
-READY_PREFIX = "[mic]"      # poc.py 打印它 = 模型/ASR 都起来了
+READY_PREFIX = "[mic]"      # pipeline.py 打印它 = 模型/ASR 都起来了
 
 
 def wait_for(proc, seconds, pump=None):
@@ -38,7 +38,7 @@ def wait_for(proc, seconds, pump=None):
 
 
 class Session:
-    """一次运行 = 一个 poc.py 子进程。"""
+    """一次运行 = 一个 pipeline.py 子进程。"""
 
     def __init__(self, root=None, log=None):
         self.root = root or cfgmod.ROOT
@@ -54,17 +54,17 @@ class Session:
 
     # ------------------------------------------------------------------ 起
     def start(self, cfg):
-        """按配置起一个 poc.py; 起不来抛 OSError。"""
+        """按配置起一个 pipeline.py; 起不来抛 OSError。"""
         ns = cfgmod.build_args(cfg)
-        argv = [cfgmod.python_exe(), "-u", os.path.join(self.root, "poc.py")] \
+        argv = [cfgmod.python_exe(), "-u", os.path.join(self.root, "pipeline.py")] \
             + cfgmod.args_to_cli(ns)[1:]
         env = os.environ.copy()
         env["PYTHONIOENCODING"] = "utf-8"
         env["PYTHONUNBUFFERED"] = "1"
-        # 停止信号文件: poc.py 看到它出现就走正常清理路径
+        # 停止信号文件: pipeline.py 看到它出现就走正常清理路径
         self.stop_file = os.path.join(tempfile.gettempdir(),
                                       f"vt_stop_{os.getpid()}_{int(time.time())}.flag")
-        # 事件文件: poc.py 把"这句中文/这句英文"写成 JSONL, 界面按 id 配对
+        # 事件文件: pipeline.py 把"这句中文/这句英文"写成 JSONL, 界面按 id 配对
         self.event_path = os.path.join(tempfile.gettempdir(),
                                        f"vt_events_{os.getpid()}_{int(time.time())}.jsonl")
         for p in (self.stop_file, self.event_path):
@@ -145,11 +145,11 @@ class Session:
             self._drop_stop_file()
             return
         self.log("停止中 …", "warn")
-        # 启动阶段(model/ASR 还在加载, 十几秒)停止要多等: poc.py 得先加载完
+        # 启动阶段(model/ASR 还在加载, 十几秒)停止要多等: pipeline.py 得先加载完
         # 才会去看停止信号, 之后才能走正常清理
         wait = 5 if self.ready else 25
         try:
-            # 1) 优雅: 写停止信号文件, 让 poc.py 走 finally 清理(收 crispasr/声卡)
+            # 1) 优雅: 写停止信号文件, 让 pipeline.py 走 finally 清理(收 crispasr/声卡)
             if stop_file:
                 try:
                     with open(stop_file, "w") as f:

@@ -10,7 +10,7 @@ import sys
 import os
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from poc import LlamaTranslator  # noqa: E402
+from pipeline import LlamaTranslator  # noqa: E402
 
 # (中文, 英文里必须出现的关键词之一即可)
 CASES = [

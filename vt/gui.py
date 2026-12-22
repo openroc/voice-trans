@@ -1,16 +1,16 @@
 """vt 的图形界面: 一个窗口管住"选参数 -> 启停 -> 看日志"。
 
 这一层只管界面(Tk 控件 + 事件绑定), 别的都在下面:
-- 进程生命周期: vt/session.py(起停 poc.py, 收它的输出)
+- 进程生命周期: vt/session.py(起停 pipeline.py, 收它的输出)
 - 结构化事件: vt/events.py(读事件文件, 按 id 配中英)
 - 中英对照模型: vt/pairs.py
 - 日志缓冲: vt/logbuf.py
 - 配置/预检: vt/config.py, vt/doctor.py
 
 实现要点:
-- 核心链路不动: 界面只是拼出 poc.py 的命令行, 用子进程跑(音频/声卡/模型都在那边,
+- 核心链路不动: 界面只是拼出 pipeline.py 的命令行, 用子进程跑(音频/声卡/模型都在那边,
   崩了也不拖死窗口), 日志实时读回来显示。
-- 停止用 CTRL_BREAK: poc.py 已有 KeyboardInterrupt 清理路径(会收掉 crispasr),
+- 停止用 CTRL_BREAK: pipeline.py 已有 KeyboardInterrupt 清理路径(会收掉 crispasr),
   所以先温和停, 几秒不退再 terminate/kill 兜底。
 - 配置(设备/后端/参数)落盘到 config.toml, 下次打开沿用上次。
 """
@@ -77,7 +77,7 @@ class App:
         # 这里只负责把它们的样子画到窗口上
         self.logbuf = logbufmod.LogBuffer()   # 日志历史(窗口关着也不丢)
         self.pair_model = pairsmod.PairStore()   # 中英对照(按句子 id 配对)
-        self.session = sessionmod.Session(log=self._log)   # poc.py 子进程
+        self.session = sessionmod.Session(log=self._log)   # pipeline.py 子进程
         self.log = None             # 日志窗口里的 Text(窗口没开时是 None)
         self.log_win = None         # 日志窗口(Toplevel)
         self.pairs = None             # 中英对照(Text, 自己按宽度折行)
@@ -765,7 +765,7 @@ class App:
 
         关窗口(X)只是收进托盘, 链路继续跑; 想结束这个程序点界面上的「退出」
         (或托盘右键菜单里的「退出」)。走的是和「停止」一样的干净路径: 写
-        停止信号文件让 poc.py 自己收尾(收 crispasr / 释放声卡)。
+        停止信号文件让 pipeline.py 自己收尾(收 crispasr / 释放声卡)。
 
         任何一步出错都还是要关掉窗口, 并且不能把子进程留在后台跑着。
         """

@@ -1,13 +1,13 @@
 """模型/运行时文件的位置和查找规则(纯 stdlib, 谁都能 import)。
 
 为什么单独放一个模块:
-- poc.py(核心链路)和 vt/doctor.py(预检)都要知道"模型在哪、crispasr 在哪、
-  TTS 音色该选哪个"。以前预检是 import poc 拿这些的, 结果为了看几个文件
+- pipeline.py(核心链路)和 vt/doctor.py(预检)都要知道"模型在哪、crispasr 在哪、
+  TTS 音色该选哪个"。以前预检是 import pipeline 拿这些的, 结果为了看几个文件
   在不在, 把 torch/transformers/sherpa_onnx 全拉起来了(慢, 还占内存)。
-- poc.py 保持能独立跑(`python poc.py`), 所以这个模块放在仓库根目录,
+- pipeline.py 保持能独立跑(`python pipeline.py`), 所以这个模块放在仓库根目录,
   放在 vt/ 包的外面, 两边都能 import, 谁也不依赖谁。
 
-分层位置: 共享内核(最底层) <- 核心链路(poc.py) / 应用层(vt/*)
+分层位置: 共享内核(最底层) <- 核心链路(pipeline.py) / 应用层(vt/*)
 """
 import os
 

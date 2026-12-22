@@ -41,23 +41,23 @@ def cmd_doctor(args, cfg):
 
 def cmd_run(args, cfg):
     _ensure_path()
-    import poc
+    import pipeline
     ns = cfgmod.build_args(cfg)
-    poc.run_live(ns)
+    pipeline.run_live(ns)
     return 0
 
 
 def cmd_file(args, cfg):
     _ensure_path()
-    import poc
+    import pipeline
     ns = cfgmod.build_args(cfg, {"file": args.wav, "out": args.out})
-    poc.run_file(ns)
+    pipeline.run_file(ns)
     return 0
 
 
 def cmd_devices(args, cfg):
     _ensure_path()
-    import poc
+    import pipeline
     import sounddevice as sd
     for i, d in enumerate(sd.query_devices()):
         print(f"{i:3d}  in={d['max_input_channels']} out={d['max_output_channels']}  {d['name']}")

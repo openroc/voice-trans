@@ -23,7 +23,7 @@ import numpy as np
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
-import poc  # noqa: E402
+import pipeline  # noqa: E402
 
 FAILED = []
 
@@ -39,9 +39,9 @@ def check(name, cond, detail=""):
 # --------------------------------------------------------------------------- 辅助
 def bare_server_asr(ws=512):
     """造一个不启动 server/线程的 FireRedServerAsr, 只测纯逻辑."""
-    a = object.__new__(poc.FireRedServerAsr)
+    a = object.__new__(pipeline.FireRedServerAsr)
     a.model = ""
-    a.pre_roll = int(0.30 * poc.SAMPLE_RATE)
+    a.pre_roll = int(0.30 * pipeline.SAMPLE_RATE)
     a.max_utt_samples = 0
     a._buf = np.zeros(0, dtype=np.float32)
     a._next_win = 0
@@ -77,7 +77,7 @@ def test_firered_exe_explicit_path():
     """H3: 显式指定的 exe 不存在时必须报错, 不能静默回退"""
     missing = os.path.join(tempfile.gettempdir(), "no_such_crispasr.exe")
     try:
-        poc._find_firered_exe(missing)
+        pipeline._find_firered_exe(missing)
         check("H3 显式 exe 路径无效时报错", False, "没有抛异常")
     except FileNotFoundError:
         check("H3 显式 exe 路径无效时报错", True)
@@ -85,7 +85,7 @@ def test_firered_exe_explicit_path():
         f.write(b"MZ")
         tmp = f.name
     try:
-        check("H3 显式 exe 路径有效时直接使用", poc._find_firered_exe(tmp) == tmp)
+        check("H3 显式 exe 路径有效时直接使用", pipeline._find_firered_exe(tmp) == tmp)
     finally:
         os.unlink(tmp)
 
@@ -93,7 +93,7 @@ def test_firered_exe_explicit_path():
 def test_transcribe_retry():
     """H1: 5xx/网络错误要重试, 4xx 直接失败"""
     calls = {"n": 0}
-    orig = poc.urllib.request.urlopen
+    orig = pipeline.urllib.request.urlopen
 
     def fake(urlopen_req=None, timeout=None):
         calls["n"] += 1
@@ -101,11 +101,11 @@ def test_transcribe_retry():
             raise urllib.error.HTTPError("http://x", 503, "busy", {}, None)
         return FakeHttpResponse({"text": "你好"})
 
-    a = object.__new__(poc.FireRedServerAsr)
+    a = object.__new__(pipeline.FireRedServerAsr)
     a.url = "http://127.0.0.1:1"
     a._http_timeout = 1.0
     a._http_retries = 2
-    poc.urllib.request.urlopen = fake
+    pipeline.urllib.request.urlopen = fake
     try:
         text = a._transcribe(np.zeros(1600, dtype=np.float32))
         check("H1 前两次 503 后重试成功", text == "你好" and calls["n"] == 3,
@@ -113,7 +113,7 @@ def test_transcribe_retry():
     except Exception as e:
         check("H1 前两次 503 后重试成功", False, f"异常 {e}")
     finally:
-        poc.urllib.request.urlopen = orig
+        pipeline.urllib.request.urlopen = orig
 
     # 4xx 不重试
     calls["n"] = 0
@@ -122,17 +122,17 @@ def test_transcribe_retry():
         calls["n"] += 1
         raise urllib.error.HTTPError("http://x", 404, "nope", {}, None)
 
-    poc.urllib.request.urlopen = fake_404
+    pipeline.urllib.request.urlopen = fake_404
     try:
         a._transcribe(np.zeros(1600, dtype=np.float32))
         check("H1 4xx 不重试", False, "没有抛异常")
     except Exception:
         check("H1 4xx 不重试", calls["n"] == 1, f"calls={calls['n']}")
     finally:
-        poc.urllib.request.urlopen = orig
+        pipeline.urllib.request.urlopen = orig
 
 
-class FakeStreamAsr(poc.FireRedAsr):
+class FakeStreamAsr(pipeline.FireRedAsr):
     """不启动子进程的 stream ASR, 用于测 finish() 收句"""
 
     def __init__(self, items):
@@ -159,7 +159,7 @@ def test_stream_finish_collects_all():
 def test_emit_no_overlap():
     """M1: 相邻两句的送解码音频不能重叠(以前 post-roll 会重复计入)"""
     a = bare_server_asr()
-    n = poc.SAMPLE_RATE
+    n = pipeline.SAMPLE_RATE
     buf = np.concatenate([
         np.zeros(int(0.5 * n), dtype=np.float32),   # 前置静音
         np.ones(int(1.0 * n), dtype=np.float32),     # "语音"
@@ -183,7 +183,7 @@ def test_emit_no_overlap():
 def test_emit_real_speech_end():
     """M8: 端到端延时要以"真实停口"为起点(主 VAD 会保持 True, 不能直接用)"""
     a = bare_server_asr()
-    n = poc.SAMPLE_RATE
+    n = pipeline.SAMPLE_RATE
     a._buf = np.ones(int(2.0 * n), dtype=np.float32)
     a._in_speech = True
     a._speech_start = 0
@@ -201,7 +201,7 @@ def test_emit_real_speech_end():
 def test_emit_forced_flag():
     """M3: 强制切句要打标记, 供上层不统计端到端延时"""
     a = bare_server_asr()
-    a._buf = np.ones(int(1.0 * poc.SAMPLE_RATE), dtype=np.float32)
+    a._buf = np.ones(int(1.0 * pipeline.SAMPLE_RATE), dtype=np.float32)
     a._in_speech = True
     a._speech_start = 0
     a._raw_start = 0
@@ -214,7 +214,7 @@ def test_emit_forced_flag():
 def test_latency_csv_speech_s():
     """M2: CSV 里 speech_s 要保留小数"""
     path = os.path.join(tempfile.mkdtemp(), "lat.csv")
-    rec = poc.LatencyRecorder(path)
+    rec = pipeline.LatencyRecorder(path)
     rec.add(zh="a", en="b", asr_ms=867.4, queue_ms=71.2, mt_ms=939.0,
             tts_first_ms=421.0, tts_total_ms=5365.0, e2e_ms=2298.0, speech_s=5.53)
     rec.close()
@@ -226,7 +226,7 @@ def test_latency_csv_speech_s():
 
 def test_tts_empty_text_warns():
     """H5: 译文没有可朗读字符时要给出提示"""
-    t = object.__new__(poc.Tts)
+    t = object.__new__(pipeline.Tts)
     t.tts = type("FakeTts", (), {"sample_rate": 22050})()
     buf = io.StringIO()
     with contextlib.redirect_stdout(buf):
@@ -238,7 +238,7 @@ def test_tts_empty_text_warns():
 
 def test_tts_write_failure_warns():
     """M5: 输出设备写失败不能静默"""
-    t = object.__new__(poc.Tts)
+    t = object.__new__(pipeline.Tts)
 
     class BadOut:
         def write(self, data):
@@ -258,9 +258,9 @@ def test_resample_continuity():
     st = {}
     parts = []
     for i in range(0, len(x), 800):
-        parts.append(poc.resample_audio(x[i:i + 800], 48000, 16000, st))
+        parts.append(pipeline.resample_audio(x[i:i + 800], 48000, 16000, st))
     y = np.concatenate(parts)
-    ref = poc.resample_audio(x, 48000, 16000)
+    ref = pipeline.resample_audio(x, 48000, 16000)
     check("重采样整数倍率长度一致", len(y) == len(ref), f"{len(y)} vs {len(ref)}")
     check("重采样整数倍率数值接近", np.max(np.abs(y[:len(ref)] - ref)) < 0.02)
 
@@ -272,19 +272,19 @@ def test_find_tts_onnx_picks_matching_name():
     os.makedirs(model_dir)
     for name in ("zzz_other.onnx", "en_US-ryan-medium.onnx", "model.onnx"):
         open(os.path.join(model_dir, name), "wb").close()
-    picked = os.path.basename(poc._find_tts_onnx(model_dir))
+    picked = os.path.basename(pipeline._find_tts_onnx(model_dir))
     check("L6 多个 onx 时按目录名匹配", picked == "en_US-ryan-medium.onnx", picked)
 
     d2 = tempfile.mkdtemp()
     open(os.path.join(d2, "a.onnx"), "wb").close()
-    only = os.path.basename(poc._find_tts_onnx(d2))
+    only = os.path.basename(pipeline._find_tts_onnx(d2))
     check("L6 只有一个 onnx 时直接用", only == "a.onnx", only)
 
     # 兜底: 谁都匹配不上时按文件名长度挑, 同长度要可复现(不能靠 listdir 顺序)
     d3 = tempfile.mkdtemp()
     for name in ("b.onnx", "a.onnx"):
         open(os.path.join(d3, name), "wb").close()
-    picks = {os.path.basename(poc._find_tts_onnx(d3)) for _ in range(5)}
+    picks = {os.path.basename(pipeline._find_tts_onnx(d3)) for _ in range(5)}
     check("L6 兜底选择可复现", len(picks) == 1, str(picks))
 
 
@@ -295,16 +295,16 @@ def test_port_in_use():
     try:
         s.bind(("127.0.0.1", 0))
         port = s.getsockname()[1]
-        busy = poc._port_in_use(port)
+        busy = pipeline._port_in_use(port)
     finally:
         s.close()
     check("L4 占用中的端口判定为已占用", busy is True)
-    check("L4 释放后的端口判定为空闲", poc._port_in_use(port) is False)
+    check("L4 释放后的端口判定为空闲", pipeline._port_in_use(port) is False)
 
 
 def test_open_log_appends_and_survives_locked_file():
     """L5: 日志要追加写; 截断失败(别的实例开着)也不能把日志整个丢掉"""
-    a = object.__new__(poc.FireRedServerAsr)
+    a = object.__new__(pipeline.FireRedServerAsr)
     d = tempfile.mkdtemp()
     path = os.path.join(d, "srv.log")
     with open(path, "wb") as f:
@@ -329,35 +329,35 @@ def test_open_log_appends_and_survives_locked_file():
 def test_transcribe_timeout_override():
     """预热要能单独指定短超时/不重试, 否则失败时启动会拖成几分钟"""
     calls = {"n": 0}
-    orig = poc.urllib.request.urlopen
+    orig = pipeline.urllib.request.urlopen
 
     def fake(req=None, timeout=None):
         calls["n"] += 1
         raise urllib.error.HTTPError("http://x", 503, "busy", {}, None)
 
-    a = object.__new__(poc.FireRedServerAsr)
+    a = object.__new__(pipeline.FireRedServerAsr)
     a.url = "http://127.0.0.1:1"
     a._http_timeout = 30.0
     a._http_retries = 2
-    poc.urllib.request.urlopen = fake
+    pipeline.urllib.request.urlopen = fake
     try:
         a._transcribe(np.zeros(1600, dtype=np.float32), timeout=1.0, retries=0)
         check("T 预热指定 retries=0 时不重试", False, "没有抛异常")
     except Exception:
         check("T 预热指定 retries=0 时不重试", calls["n"] == 1, f"calls={calls['n']}")
     finally:
-        poc.urllib.request.urlopen = orig
+        pipeline.urllib.request.urlopen = orig
 
 
 def test_sherpa_endpoint_rules():
     """rule1 是"还没解出内容"时的保护性地板, rule2 才是正常路径的收句阈值"""
-    r1, r2 = poc._sherpa_endpoint_rules(1.0)
+    r1, r2 = pipeline._sherpa_endpoint_rules(1.0)
     check("端点规则 默认 rule1 地板 2.4", (r1, r2) == (2.4, 1.0), f"{r1},{r2}")
-    r1, r2 = poc._sherpa_endpoint_rules(3.0)
+    r1, r2 = pipeline._sherpa_endpoint_rules(3.0)
     check("端点规则 rule1 不低于 rule2", (r1, r2) == (3.0, 3.0), f"{r1},{r2}")
-    r1, r2 = poc._sherpa_endpoint_rules(1.0, rule1_floor=1.0)
+    r1, r2 = pipeline._sherpa_endpoint_rules(1.0, rule1_floor=1.0)
     check("端点规则 rule1 可被显式调低", (r1, r2) == (1.0, 1.0), f"{r1},{r2}")
-    r1, r2 = poc._sherpa_endpoint_rules(1.0, rule1_floor=0.5)
+    r1, r2 = pipeline._sherpa_endpoint_rules(1.0, rule1_floor=0.5)
     check("端点规则 rule1 仍不小于 rule2", (r1, r2) == (1.0, 1.0), f"{r1},{r2}")
 
 
@@ -375,12 +375,12 @@ def test_make_asr_passes_rule1():
         endpoint_silence = 1.2
         endpoint_rule1 = 0.8
 
-    orig = poc.StreamingAsr
-    poc.StreamingAsr = FakeStreamingAsr
+    orig = pipeline.StreamingAsr
+    pipeline.StreamingAsr = FakeStreamingAsr
     try:
-        poc.make_asr(Args())
+        pipeline.make_asr(Args())
     finally:
-        poc.StreamingAsr = orig
+        pipeline.StreamingAsr = orig
     check("make_asr 把 endpoint_rule1 传给 StreamingAsr",
           captured.get("rule1") == 0.8 and captured.get("silence") == 1.2,
           str(captured))
@@ -443,7 +443,7 @@ def test_log_file_config():
 
 def test_job_queue_barge_in_keeps_pending():
     """打断(barge-in)不能把排队没播的句子弄丢, 也不能作废它们"""
-    jq = poc.JobQueue()
+    jq = pipeline.JobQueue()
     jq.put("第一句", {})
     jq.put("第二句", {})
     jq.put("第三句", {})
@@ -461,7 +461,7 @@ def test_job_queue_barge_in_keeps_pending():
 
 def test_job_queue_stale_job_not_dropped():
     """被打断前的旧任务重新盖上 generation, worker 才不会当成过期任务丢掉"""
-    jq = poc.JobQueue()
+    jq = pipeline.JobQueue()
     jq.put("排队中的", {})
     jq.bump()                       # 打断: generation 变了
     item = jq.take()
@@ -471,7 +471,7 @@ def test_job_queue_stale_job_not_dropped():
 
 def test_job_queue_restore_front():
     """被打断的那句塞回队首, 下一个就播它(不会排到新句后面)"""
-    jq = poc.JobQueue()
+    jq = pipeline.JobQueue()
     jq.put("排队的", {})
     jq.restore_front("被打断的", {})
     check("队首标记为要等停口", jq.front_needs_silence())
@@ -485,7 +485,7 @@ def test_job_queue_restore_front():
 
 def test_job_queue_clear():
     """退出时要能把队列清空"""
-    jq = poc.JobQueue()
+    jq = pipeline.JobQueue()
     jq.put("一句", {})
     jq.restore_front("补播", {})
     jq.clear()
@@ -495,7 +495,7 @@ def test_job_queue_clear():
 
 def test_job_queue_restore_bounded():
     """连续抢话时同一句不能无限补播, 再被打断就放弃"""
-    jq = poc.JobQueue()
+    jq = pipeline.JobQueue()
     meta = {}
     check("第一次放回队首成功", jq.restore_front("反复被打断的", meta))
     jq.take()
@@ -503,7 +503,7 @@ def test_job_queue_restore_bounded():
     check("队列里没有残留", jq.pending() == 0)
 
     # bump 不能把补播标记弄丢: 打断后仍要等停口, 否则刚补播又被截断
-    jq2 = poc.JobQueue()
+    jq2 = pipeline.JobQueue()
     m2 = {}
     jq2.restore_front("补播", m2)
     jq2.bump()
@@ -513,16 +513,16 @@ def test_job_queue_restore_bounded():
 def test_has_speech_content():
     """firered 的静音误识别 <sil>? 不该当成一句话送去翻译/TTS"""
     for s in ("<sil>?", "？", "? </sil>", "…", "  <sil>  </sil>  "):
-        check(f"过滤无内容转写 {s!r}", not poc.has_speech_content(s))
+        check(f"过滤无内容转写 {s!r}", not pipeline.has_speech_content(s))
     for s in ("嗯", "go", "a", "123", "今天几号", "<sil>? 你好"):
-        check(f"保留有内容转写 {s!r}", poc.has_speech_content(s))
+        check(f"保留有内容转写 {s!r}", pipeline.has_speech_content(s))
 
 
 def test_mt_empty_translation_retried():
     """模型返回空译文时要重试, 不能静默把句子丢掉"""
     calls = []
 
-    class FakeTr(poc.LlamaTranslator):
+    class FakeTr(pipeline.LlamaTranslator):
         def __init__(self, outs):
             super().__init__(base_url="http://x", timeout=5, mode="completion")
             self.outs = list(outs)
@@ -549,7 +549,7 @@ def test_mt_chinese_echo_retried():
     """模型把中文原样抄回来(没翻)也算失败, 要重试"""
     calls = []
 
-    class FakeTr(poc.LlamaTranslator):
+    class FakeTr(pipeline.LlamaTranslator):
         def __init__(self):
             super().__init__(base_url="http://x", timeout=5, mode="completion")
 
@@ -565,22 +565,22 @@ def test_mt_chinese_echo_retried():
 
 def test_cut_repetition():
     """模型复读(runaway)时要截断, 否则会连着念几十秒"""
-    out = poc.cut_repetition("Just be " * 60)
+    out = pipeline.cut_repetition("Just be " * 60)
     check("复读会被截断", out == "just be", repr(out))
-    out = poc.cut_repetition("just be, ... just be, ... just be, ... just be,")
+    out = pipeline.cut_repetition("just be, ... just be, ... just be, ... just be,")
     check("带标点的复读也会被截断", out == "just be", repr(out))
-    out = poc.cut_repetition("The first kind is called for and ALWAYS, and ALWAYS, and ALWAYS")
+    out = pipeline.cut_repetition("The first kind is called for and ALWAYS, and ALWAYS, and ALWAYS")
     check("正常前缀保留, 复读部分砍掉",
           out == "the first kind is called for and always", repr(out))
     for good in ("very very good", "No, no, no, I really do not want to go there",
                  "Well, this is written very clearly."):
-        check("正常句子不动: %r" % good[:24], poc.cut_repetition(good) == good,
-              repr(poc.cut_repetition(good)))
+        check("正常句子不动: %r" % good[:24], pipeline.cut_repetition(good) == good,
+              repr(pipeline.cut_repetition(good)))
 
 
 def test_mt_repetition_truncated():
     """译文复读时要截断再拿去播"""
-    class FakeTr(poc.LlamaTranslator):
+    class FakeTr(pipeline.LlamaTranslator):
         def __init__(self):
             super().__init__(base_url="http://x", timeout=5, mode="completion")
 
@@ -638,7 +638,7 @@ def test_alert_sound():
     check("提示音文件在仓库里", os.path.isfile(path), path)
     if not os.path.isfile(path):
         return
-    loaded = poc.load_wav_mono(path)
+    loaded = pipeline.load_wav_mono(path)
     check("提示音能读出来", loaded is not None)
     if loaded is None:
         return
@@ -657,8 +657,8 @@ def test_alert_sound():
         w.setframerate(8000)
         w.writeframes(b"".join(struct.pack("<h", 0) for _ in range(800)))
 
-    t = object.__new__(poc.Tts)
-    t._alert = poc.load_wav_mono(tmp)
+    t = object.__new__(pipeline.Tts)
+    t._alert = pipeline.load_wav_mono(tmp)
     t.alert_delay = 0.2
     written = []
 
@@ -675,7 +675,7 @@ def test_alert_sound():
           spent >= 0.1 + 0.2 - 0.02, f"{spent:.3f}s")
 
     # 不给提示音文件时直接跳过, 不该有任何等待
-    t2 = object.__new__(poc.Tts)
+    t2 = object.__new__(pipeline.Tts)
     t2._alert = None
     t2.alert_delay = 5.0
     written2 = []
@@ -705,7 +705,7 @@ def test_alert_sound():
 
 def test_alert_before_english():
     """放英文之前得先放提示音(顺序不能反), 中间还得隔够配置的秒数"""
-    t = object.__new__(poc.Tts)
+    t = object.__new__(pipeline.Tts)
 
     class FakeTts:
         sample_rate = 22050
@@ -723,7 +723,7 @@ def test_alert_before_english():
         w.setsampwidth(2)
         w.setframerate(8000)
         w.writeframes(b"".join(struct.pack("<h", 1000) for _ in range(800)))
-    t._alert = poc.load_wav_mono(tmp)
+    t._alert = pipeline.load_wav_mono(tmp)
     t.alert_delay = 0.3
 
     writes = []
@@ -961,19 +961,19 @@ def test_pair_store():
 
 
 def test_config_defaults_match_poc():
-    """配置里的默认值必须和 poc.py 的 argparse 默认值一致。
+    """配置里的默认值必须和 pipeline.py 的 argparse 默认值一致。
 
-    这两边是各写各的(界面要能改默认值, poc.py 要能独立跑), 以前靠注释提醒
+    这两边是各写各的(界面要能改默认值, pipeline.py 要能独立跑), 以前靠注释提醒
     人肉同步, 漏改的话界面默认值和实际跑起来的不一样, 很难自己发现。
     这条用例把两边对着看。
 
     有意不一样的两项(不算错):
-      - alert_wav: 配置里给了默认路径, poc.py 默认 None(不给就不放提示音);
+      - alert_wav: 配置里给了默认路径, pipeline.py 默认 None(不给就不放提示音);
         配置里 alert_enabled 默认是关的, 所以不影响。
-      - alert_delay: 配置里 1.0 秒, poc.py 0.0 秒(同上, 只在开了提示音时用)。
+      - alert_delay: 配置里 1.0 秒, pipeline.py 0.0 秒(同上, 只在开了提示音时用)。
     """
     from vt import config as cfgmod
-    ns = poc.build_parser().parse_args([])
+    ns = pipeline.build_parser().parse_args([])
     d = cfgmod.DEFAULTS
 
     def norm(v):
@@ -1004,9 +1004,9 @@ def test_config_defaults_match_poc():
         ("audio.barge_rms", d["audio"]["barge_rms"], ns.barge_rms),
     ]
     bad = [(name, a, b) for name, a, b in same if a != b]
-    check("配置默认值和 poc.py 的默认值一致", not bad, str(bad))
+    check("配置默认值和 pipeline.py 的默认值一致", not bad, str(bad))
 
-    # 音色目录: 配置里是相对仓库根的路径, poc.py 里是绝对路径, 对齐后再比
+    # 音色目录: 配置里是相对仓库根的路径, pipeline.py 里是绝对路径, 对齐后再比
     check("tts.model_dir 默认值一致",
           cfgmod.resolve_path(d["tts"]["model_dir"]) == ns.tts_model_dir,
           f"{cfgmod.resolve_path(d['tts']['model_dir'])} != {ns.tts_model_dir}")
@@ -1465,14 +1465,14 @@ def test_gui_stop_keeps_ui_alive():
 
 
 def test_gui_event_file():
-    """事件文件: poc 写 JSONL, 界面按 id 读出来配对"""
+    """事件文件: pipeline 写 JSONL, 界面按 id 读出来配对"""
     tmpdir = tempfile.mkdtemp()
     path = os.path.join(tmpdir, "events.jsonl")
-    fh = poc.open_event_file(path)
+    fh = pipeline.open_event_file(path)
     check("事件文件能打开", fh is not None)
-    poc.emit_event({"t": "zh", "id": 7, "zh": "测试中文"})
-    poc.emit_event({"t": "en", "id": 7, "en": "Test English"})
-    poc.close_event_file(fh)
+    pipeline.emit_event({"t": "zh", "id": 7, "zh": "测试中文"})
+    pipeline.emit_event({"t": "en", "id": 7, "en": "Test English"})
+    pipeline.close_event_file(fh)
     with open(path, "r", encoding="utf-8") as f:
         lines = [json.loads(ln) for ln in f if ln.strip()]
     check("事件文件里每行一个 JSON", len(lines) == 2, str(lines))
@@ -1480,7 +1480,7 @@ def test_gui_event_file():
     check("英文事件内容对", lines[1] == {"t": "en", "id": 7, "en": "Test English"}, str(lines[1]))
 
     # 没开事件文件时 emit_event 不能炸
-    poc.emit_event({"t": "zh", "id": 8, "zh": "不该写出去"})
+    pipeline.emit_event({"t": "zh", "id": 8, "zh": "不该写出去"})
     with open(path, "r", encoding="utf-8") as f:
         n = len([ln for ln in f if ln.strip()])
     check("关了事件文件就不再写", n == 2, str(n))

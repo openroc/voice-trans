@@ -18,20 +18,20 @@ import numpy as np
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 sys.path.insert(0, os.path.join(ROOT, "tools"))
-import poc  # noqa: E402
+import pipeline  # noqa: E402
 import bench_live  # noqa: E402
 
 
 def build_pcm(src_wav, repeat, gap_s):
     w = wave.open(src_wav, "rb")
     pcm = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16).astype(np.float32) / 32768.0
-    gap = np.zeros(int(gap_s * poc.SAMPLE_RATE), dtype=np.float32)
+    gap = np.zeros(int(gap_s * pipeline.SAMPLE_RATE), dtype=np.float32)
     parts = []
     for i in range(repeat):
         if i:
             parts.append(gap)
         parts.append(pcm)
-    parts.append(np.zeros(int(4.0 * poc.SAMPLE_RATE), dtype=np.float32))
+    parts.append(np.zeros(int(4.0 * pipeline.SAMPLE_RATE), dtype=np.float32))
     return np.concatenate(parts)
 
 
@@ -97,7 +97,7 @@ def main():
         latency_csv = csv_path
 
     try:
-        poc.run_live(Args())
+        pipeline.run_live(Args())
     except KeyboardInterrupt:
         pass
     print("\n===== 分环节延时汇总 =====")

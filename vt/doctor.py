@@ -15,7 +15,7 @@ import subprocess
 import sys
 
 # 模型/运行时的路径规则在共享内核里(纯 stdlib)。
-# 以前这里 import poc 拿路径, 结果预检会把 torch/transformers/sherpa_onnx
+# 以前这里 import pipeline 拿路径, 结果预检会把 torch/transformers/sherpa_onnx
 # 全拉起来 —— 为了看几个文件在不在, 代价太大。
 import model_paths
 

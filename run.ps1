@@ -1,5 +1,5 @@
 ﻿# 启动实时语音翻译 (中文 -> 英文)
-# 用法: .\run.ps1  [额外参数传给 poc.py]
+# 用法: .\run.ps1  [额外参数传给 pipeline.py]
 param(
     [int]$Mic = 60,
     [int]$OutDevice = 56,
@@ -32,7 +32,7 @@ if ($stale) {
 }
 
 $cliArgs = @(
-    "poc.py",
+    "pipeline.py",
     "--mic", $Mic,
     "--out-device", $OutDevice,
     "--endpoint-silence", $EndpointSilence,
