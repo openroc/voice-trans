@@ -27,12 +27,105 @@
 
 ## 导航
 
-- [快速开始](#快速开始) · [图形界面 vt-gui](#图形界面-vt-gui) · [命令行 vt-cli](#命令行-vt-cli)
+- [环境准备](#环境准备) · [快速开始](#快速开始)
+- [图形界面 vt-gui](#图形界面-vt-gui) · [命令行 vt-cli](#命令行-vt-cli)
 - [命令行参数速查](#命令行参数速查) · [文件结构](#文件结构)
 - [实时模式行为](#实时模式行为) · [ASR 后端](#asr-后端) · [GPU 翻译方案](#gpu-翻译方案)
 - [输出到虚拟麦克风](#输出到虚拟麦克风)
 - [实测数据](#实测数据) · [分环节延时评估](#分环节延时评估)
 - [已知限制](#已知限制) · [版本坑](#版本坑)
+
+## 环境准备
+
+`models/` 和 `tools/crispasr/` 都不入库（体积大），要自己下。
+**最快的办法是跑一遍下载脚本**（PowerShell 5.1 可用）：
+
+```powershell
+# 只下 CPU 路线要的（ASR + 翻译 + TTS + VAD，约 670MB）
+.\tools\fetch_models.ps1
+
+# 连 GPU 路线一起下（FireRed GGUF + MT GGUF + llama-server + crispasr，再加约 3.6GB）
+.\tools\fetch_models.ps1 -Gpu
+```
+
+脚本只下「跑得起来」的那些文件，不下仓库里用不上的（`tf_model.h5`、`rust_model.ot`
+这些另外的权重格式）。已经下过的会跳过，重下加 `-Force`。下完跑 `python -m vt doctor` 验一遍。
+
+> 网络：`huggingface.co` 直连一般超时，脚本统一走 **`hf-mirror.com`** 镜像；
+> GitHub 直连正常。
+
+### 各文件的下载地址
+
+下面地址都指向 `hf-mirror.com`（`huggingface.co` 直连超时）。想用官方域名就把
+`hf-mirror.com` 换成 `huggingface.co`，两者都验证过能下。体积是本机实测的实际大小。
+
+**ASR（sherpa 流式 paraformer，中英双语，int8）** → `models/asr/`
+
+| 文件 | 大小 | 地址 |
+|---|---|---|
+| `encoder.int8.onnx` | 157.8 MB | `https://hf-mirror.com/csukuangfj/sherpa-onnx-streaming-paraformer-bilingual-zh-en/resolve/main/encoder.int8.onnx` |
+| `decoder.int8.onnx` | 68.3 MB | 同上，把文件名换成 `decoder.int8.onnx` |
+| `tokens.txt` | 0.1 MB | 同上，把文件名换成 `tokens.txt` |
+
+> 官方 GitHub release（`k2-fsa/sherpa-onnx` 的 `asr-models`）也有同一个模型：
+> `sherpa-onnx-streaming-paraformer-bilingual-zh-en.tar.bz2`（999 MB，含 fp32 副本，
+> 只挑 int8 用的话不必下）。上面的镜像仓库已经切成 int8 三个文件，省事。
+
+**翻译（opus-mt-zh-en，CPU）** → `models/mt/`
+
+仓库 `Helsinki-NLP/opus-mt-zh-en`，需要这 8 个文件（`tf_model.h5`、`rust_model.ot` 不用下）：
+`config.json`、`generation_config.json`、`metadata.json`、`pytorch_model.bin`（297.6 MB）、
+`source.spm`、`target.spm`、`tokenizer_config.json`、`vocab.json`。
+基址 `https://hf-mirror.com/Helsinki-NLP/opus-mt-zh-en/resolve/main/<文件名>`。
+
+**TTS（piper 音色）** → `models/tts/vits-piper-en_US-<voice>-medium/`
+
+每个音色目录要 4 样东西：`en_US-<voice>-medium.onnx`（60.3 MB）、
+`en_US-<voice>-medium.onnx.json`、`tokens.txt`，以及 `espeak-ng-data/` 词典目录（355 个小文件，
+sherpa 合成英文要用）。仓库地址：
+
+- 女声（默认）：`https://hf-mirror.com/csukuangfj/vits-piper-en_US-lessac-medium`
+- 男声：`https://hf-mirror.com/csukuangfj/vits-piper-en_US-ryan-medium`
+
+`espeak-ng-data/` 有几百个文件，用 `huggingface_hub` 的 `snapshot_download` 一次拉完最省事
+（脚本就是这么做的）：
+
+```powershell
+$env:HF_ENDPOINT = "https://hf-mirror.com"
+.venv\Scripts\python.exe -c "from huggingface_hub import snapshot_download; snapshot_download('csukuangfj/vits-piper-en_US-lessac-medium', local_dir=r'models\tts\vits-piper-en_US-lessac-medium')"
+```
+
+**VAD（Silero，firered 后端切句用）** → `models/vad/`
+
+`https://hf-mirror.com/csukuangfj/vad/resolve/main/silero_vad.onnx`（1.7 MB）
+
+**GPU 路线（可选）**
+
+| 用途 | 文件 | 大小 | 地址 |
+|---|---|---|---|
+| FireRed ASR | `firered-asr2-aed-q8_0.gguf` | 1396.9 MB | `https://hf-mirror.com/cstr/firered-asr2-aed-GGUF/resolve/main/firered-asr2-aed-q8_0.gguf` |
+| MT（llama 后端） | `MiniCPM5-2B-Q4_K_M.gguf` | 1489 MB | `https://hf-mirror.com/openbmb/MiniCPM5-2B-GGUF/resolve/main/MiniCPM5-2B-Q4_K_M.gguf` |
+| llama-server | `llama-b12541-bin-win-cuda-12.4-x64.zip` | 347.3 MB | `https://github.com/ggml-org/llama.cpp/releases/download/b12541/llama-b12541-bin-win-cuda-12.4-x64.zip` |
+| crispasr（CUDA） | `crispasr-windows-x86_64-cuda126-non-cuda.zip` | 330.5 MB | `https://github.com/CrispStrobe/CrispASR/releases/download/v0.8.60/crispasr-windows-x86_64-cuda126-non-cuda.zip` |
+| crispasr（CPU 兜底） | `crispasr-windows-x86_64-cpu-legacy.zip` | 9 MB | `https://github.com/CrispStrobe/CrispASR/releases/download/v0.8.60/crispasr-windows-x86_64-cpu-legacy.zip` |
+
+> FireRed 的 GGUF 仓库还有 `firered-asr2-aed-q4_k.gguf`（918 MB，量化更小、质量略降）。
+> MT 也可换 `ggml-org/Qwen3-4B-GGUF` 的 `Qwen3-4B-Q4_K_M.gguf`。
+
+**crispasr 解压后的目录名要对**（`model_paths.find_firered_exe` 按这几个路径找）：
+
+```text
+tools/crispasr/cuda/crispasr-windows-x86_64-cuda126-non-cuda/crispasr.exe   # CUDA 版(优先)
+tools/crispasr/crispasr-windows-x86_64-cpu-legacy/crispasr.exe              # CPU 兜底
+```
+
+两个 zip 解压出来自带同名顶层目录，所以：CUDA 包解到 `tools\crispasr\cuda\`，
+CPU 包解到 `tools\crispasr\`。
+
+> `cuda126-non-cuda` 这个包**不含 CUDA runtime DLL**（省 400MB），本机得自己装
+> CUDA 12.6 runtime；想开箱即用就下 `crispasr-windows-x86_64-cuda126.zip`（749 MB，自带 runtime）。
+> 本机实际用的是**源码编译的 CUDA 版**（`tools\crispasr-src\build-cuda\bin\crispasr.exe`，
+> v0.8.60 / commit `fdbbb53`，带 sm_61），编译步骤见 [ASR 后端](#asr-后端)。
 
 ## 快速开始
 
@@ -40,6 +133,9 @@
 # 0) 环境(一次性)
 uv venv .venv --python 3.12
 uv pip install -r requirements.txt
+
+# 0.5) 模型(一次性; 见上面「环境准备」)
+.\tools\fetch_models.ps1
 
 # 1) 预检: 模型 / 设备 / llama-server / 残留进程, 有问题它会告诉你怎么修
 .venv\Scripts\python.exe -m vt doctor
@@ -96,6 +192,16 @@ Invoke-WebRequest -Uri https://hf-mirror.com/csukuangfj/vad/resolve/main/silero_
 
 不想记一串命令行参数的话用 `vt`：一个窗口管住「选参数 → 启停 → 看日志」，
 主界面右边是**中英对照表**（点英文那行就复制到剪贴板），日志在单独的窗口里看。
+
+<p align="center">
+  <img src="screenshots/Screenshot-vt-0.jpg" width="720" alt="vt 主界面：左边参数页签（ASR / 翻译 / 音频 / TTS），右边中英对照">
+  <br><sub>主界面：左边是参数页签，右边是中英对照（蓝色英文点一下就复制）</sub>
+</p>
+
+<p align="center">
+  <img src="screenshots/Screenshot-vt-1.jpg" width="720" alt="vt 中英对照铺满整个窗口：分隔线拖到最左侧时的样子">
+  <br><sub>分隔线拉到最左侧时，中英对照铺满整个窗口（这个位置会被记住）</sub>
+</p>
 
 ### 启动
 
@@ -284,13 +390,17 @@ voice-trans/
   ARCHITECTURE.md         # 分层与依赖关系(改代码前扫一眼)
   requirements.txt
   config.example.toml     # 配置示例(复制成 config.toml 再改)
-  models/
+  screenshots/            # README 里那两张界面截图
+  models/                 # 全部要自己下(不入库), 见「环境准备」
     asr/                  # encoder.int8.onnx, decoder.int8.onnx, tokens.txt
     mt/                   # opus-mt-zh-en
     vad/silero_vad.onnx   # firered 后端切句用
     tts/vits-piper-en_US-lessac-medium/   # 女声(默认)
     tts/vits-piper-en_US-ryan-medium/     # 男声(本机在用)
+    mt-gguf/              # llama 后端用的 GGUF(可选)
+    fireRed/              # firered 后端用的 GGUF(可选)
   tools/
+    fetch_models.ps1      # 按「环境准备」那一节把模型/运行时下齐
     test_units.py         # 离线单元测试
     bench_*.py            # 跑分脚本(延时/收句延迟)
     check_mt_behavior.py  # 翻译行为回归(会不会"回答问题")
@@ -356,7 +466,10 @@ CrispASR 的 `--stream` 模式每 `--stream-step` 毫秒就把"当前这整句"�
 注意：**标准 llama.cpp 不支持 `firered-asr` 架构**（会报 `unknown model architecture`），必须用 CrispASR runtime。本地已准备：
 
 - `tools/crispasr-src/build-cuda/bin/crispasr.exe` —— 本机源码编译的 **CUDA 版**（sm_61 + 通用 x86-64 基线，无 AVX2 要求）
+- `tools/crispasr/cuda/crispasr-windows-x86_64-cuda126-non-cuda/crispasr.exe` —— 官方预编译 CUDA 版（要本机有 CUDA 12.6 runtime）
 - `tools/crispasr/crispasr-windows-x86_64-cpu-legacy/crispasr.exe` —— 官方 CPU legacy 版（CPU 0.4x 实时，只做兜底）
+
+预编译包的下载直链见 [环境准备](#环境准备)（`.\tools\fetch_models.ps1 -Gpu` 会一并下好并解压到对应目录）。
 
 若需要重新编译 CUDA 版（`tools/crispasr-src` 体积 1.1GB，是独立仓库，**不入库**）：
 
@@ -381,8 +494,11 @@ git clone https://github.com/ggml-org/llama.cpp
 cmake -S llama.cpp -B llama.cpp/build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=61
 cmake --build llama.cpp/build --config Release -j --target llama-server llama-cli
 
-# 2) 下载 GGUF 模型（建议 Qwen 3/2.5 4B Instruct Q4_K_M，8GB 显存够用）
-# 放到 models/mt-gguf/<model>.gguf
+# 2) 下载 GGUF 模型（8GB 显存够用 2~4B 的 Q4_K_M）
+#    本机在用 MiniCPM5-2B Q4_K_M:
+#    https://hf-mirror.com/openbmb/MiniCPM5-2B-GGUF/resolve/main/MiniCPM5-2B-Q4_K_M.gguf
+#    放到 models/mt-gguf/<model>.gguf
+#    (也可以用 ggml-org/Qwen3-4B-GGUF 的 Qwen3-4B-Q4_K_M.gguf)
 
 # 3) 启动本地 OpenAI 兼容服务（-ngl 99 全部 offload 到 GPU）
 #    用 8090 直连后端; 8080 是本机的代理端口(多一跳, 还会偶发 502)
