@@ -1893,14 +1893,41 @@ class _TeeStdout:
         self._fh = fh
 
     def write(self, s):
-        self._stream.write(s)
-        self._fh.write(s)
-        self._fh.flush()  # 实时落盘, 崩了也能看到最后几行
+        # 日志文件已经关了(或者磁盘满了)也不能把 stdout 弄挂:
+        # 这时候抛出去会连带掩盖真正的异常
+        try:
+            self._stream.write(s)
+        except (OSError, ValueError):
+            pass
+        try:
+            self._fh.write(s)
+            self._fh.flush()  # 实时落盘, 崩了也能看到最后几行
+        except (OSError, ValueError):
+            pass
         return len(s)
 
     def flush(self):
-        self._stream.flush()
-        self._fh.flush()
+        try:
+            self._stream.flush()
+        except (OSError, ValueError):
+            pass
+        try:
+            self._fh.flush()
+        except (OSError, ValueError):
+            pass
+
+    def close(self):
+        """关掉日志文件, 并把 sys.stdout 还原回原来的流。
+
+        不还原的话: 文件关了之后任何 print 都会写到已关闭的文件上, 抛
+        "I/O operation on closed file", 把真正的异常盖掉。
+        """
+        try:
+            self._fh.close()
+        except (OSError, ValueError):
+            pass
+        if sys.stdout is self:
+            sys.stdout = self._stream
 
     def __getattr__(self, name):
         # isatty/fileno/encoding 等交给原 stdout, 免得下游库读不到
@@ -1908,7 +1935,10 @@ class _TeeStdout:
 
 
 def open_log_file(path):
-    """有路径就把 sys.stdout 包成 tee(追加写), 返回文件对象供关闭; 空路径返回 None."""
+    """有路径就把 sys.stdout 包成 tee(追加写), 返回它供关闭; 空路径返回 None.
+
+    返回的是 tee(不是裸文件), 因为关的时候还要把 sys.stdout 还原回去。
+    """
     if not path:
         return None
     path = os.path.abspath(path)
@@ -1922,8 +1952,9 @@ def open_log_file(path):
     fh.write("\n" + "=" * 60 + "\n")
     fh.write(f"启动 {time.strftime('%Y-%m-%d %H:%M:%S')}\n")
     fh.flush()
-    sys.stdout = _TeeStdout(sys.stdout, fh)
-    return fh
+    tee = _TeeStdout(sys.stdout, fh)
+    sys.stdout = tee
+    return tee
 
 
 def check(args):
