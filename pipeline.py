@@ -1581,6 +1581,16 @@ def resample_audio(x, orig_sr, target_sr, state=None):
     xp = np.linspace(0, len(x), n, endpoint=False)
     return np.interp(xp, np.arange(len(x)), x).astype(np.float32)
 
+def _skip_resample(chunk, orig_sr, target_sr, state):
+    """丢掉一块音频时, 重采样状态照样要往前推。
+
+    状态记的是"输入流读到哪儿了": 丢块不推进的话, 恢复之后相位就跟实际
+    收到的音频对不上(播放位置会错)。
+    """
+    if orig_sr != target_sr:
+        resample_audio(chunk, orig_sr, target_sr, state)
+
+
 def read_wav(path):
     with wave.open(path, "rb") as w:
         # 不用 assert: python -O 会把 assert 优化掉, 那样立体声/8bit 的 wav
@@ -1952,8 +1962,10 @@ def run_live(args):
 
                     if playing_now and not args.barge_in:
                         # 默认半双工: 播报时丢弃麦克风, 否则会把自己的英文播报再识别一遍
+                        _skip_resample(chunk, mic_sr, SAMPLE_RATE, resample_state)
                         continue
                     if now < gate_until:
+                        _skip_resample(chunk, mic_sr, SAMPLE_RATE, resample_state)
                         continue
 
                     if playing_now:
