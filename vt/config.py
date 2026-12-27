@@ -388,11 +388,18 @@ def args_to_cli(ns):
 
 
 def resolve_path(p):
-    """配置里的相对路径按仓库根目录解析(相对路径要跟着仓库走)."""
+    """配置里的路径按仓库根目录解析(相对路径要跟着仓库走)。
+
+    ~ 开头按用户目录展开(~/Models/x -> C:\\Users\\roc\\Models\\x);
+    带盘符但还是相对的(C:foo)按那个盘当前的目录解析。
+    """
     if not p:
         return p
+    p = os.path.expanduser(p)
     if os.path.isabs(p):
-        return p
+        return os.path.normpath(p)
+    if os.path.splitdrive(p)[0]:
+        return os.path.abspath(p)
     return os.path.normpath(os.path.join(ROOT, p))
 
 
