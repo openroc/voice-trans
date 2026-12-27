@@ -68,6 +68,25 @@ DARK = {
 
 PALETTES = {"light": LIGHT, "dark": DARK}
 
+# 标题栏/边框是 Windows 自己画的(DWM), 不是 Tk 画的, ttk 样式管不到。
+# DWMWA_USE_IMMERSIVE_DARK_MODE = 20, 告诉系统「这个窗口用暗色画标题栏」。
+# 只在 Windows 2004(19041)以后有效; 更早的用 19。设了不生效也不影响别的。
+_DWMWA_USE_IMMERSIVE_DARK_MODE = 20
+_DWMWA_USE_IMMERSIVE_DARK_MODE_OLD = 19
+
+# 改完属性得让系统把标题栏重画一遍, 不然要等窗口被激活才变暗。
+# SetWindowPos 的 FRAMECHANGED 让系统重算非客户区(标题栏+边框);
+# RedrawWindow 的 RDW_FRAME 才是「连非客户区一起重画」—— 少了它系统只
+# 重画客户区, 标题栏那条一直白着, 少这两个标志就前功尽弃。
+_SWP_NOSIZE = 0x0001
+_SWP_NOMOVE = 0x0002
+_SWP_NOZORDER = 0x0004
+_SWP_FRAMECHANGED = 0x0020
+_RDW_INVALIDATE = 0x0001
+_RDW_ERASE = 0x0004
+_RDW_FRAME = 0x0400
+_RDW_UPDATENOW = 0x0100
+
 # 界面上的显示名 -> 存进配置里的值
 CHOICES = [("浅色", "light"), ("深色", "dark"), ("跟随系统", "system")]
 LABEL_TO_VALUE = {label: value for label, value in CHOICES}
@@ -90,6 +109,122 @@ def system_is_dark():
         return int(val) == 0
     except Exception:
         return False
+
+
+def _hwnd_of(window):
+    """拿 Tk 窗口对应的 Windows 窗口句柄(带标题栏那个外壳)。
+
+    Tk 在 Windows 上会套一层外壳窗口: 真正的标题栏/边框画在外壳上,
+    Tk 控件画在里面的子窗口上。要改标题栏颜色得找外壳。
+    """
+    if window is None:
+        return None
+    try:
+        frame = window.wm_frame()
+    except Exception:
+        return None
+    try:
+        return int(frame, 16)
+    except (TypeError, ValueError):
+        return None
+
+
+# 正在改标题栏的窗口。改的过程中系统会发 <Map> 事件(Maximize/Restore 都会),
+# 界面那边收到就会又来改一次 —— 不挡住就成死循环了。
+_titlebar_busy = set()
+
+
+def _refresh_caption(window):
+    """逼 DWM 把标题栏重画一遍。
+
+    光设属性不管用 —— 系统手上那张标题栏还是上次画的, 得让它重画
+    一次才会换成新颜色。改一下窗口大小再改回来, 系统就得重画。
+
+    这一步用户基本看不出来(就宽了 1 个像素又缩回去), 但标题栏确实
+    跟着换了颜色。
+
+    窗口最大化的时候改不了大小, 这招用不上, 干脆不动它 —— 免得
+    为了换个标题栏颜色把用户的窗口换来换去(会一直闪)。
+    """
+    try:
+        if window.state() == "zoomed":
+            return
+        w = window.winfo_width()
+        h = window.winfo_height()
+        if w < 10 or h < 10:
+            # 窗口还没定下大小(刚创建的时候), 别乱改
+            return
+        window.geometry(f"{w + 1}x{h}")
+        window.update_idletasks()
+        window.geometry(f"{w}x{h}")
+        window.update_idletasks()
+    except Exception:
+        pass
+
+
+def set_titlebar_dark(window, on=True, refresh=True):
+    """让 Windows 把这个窗口的标题栏/边框画成暗色(on=False 换回浅色)。
+
+    标题栏和边框是 DWM 画的, 和 ttk 主题是两套东西 —— 界面配色改了,
+    标题栏还是系统默认的浅色, 得单独跟系统说一声。
+
+    refresh=False 时只设属性、不去逼系统重画。窗口刚显示出来(<Map>)的
+    时候不能直接逼 —— 那会儿窗口还在被系统摆弄, 改它大小会出问题。
+
+    深色模式(DWMWA_USE_IMMERSIVE_DARK_MODE)只在 Windows 10 2004 以后
+    有效; 老版本再试一次旧属性号。都不是 Windows 或者调用失败就安静
+    跳过 —— 顶多多一条白边, 不该因此让程序起不来。
+    """
+    if sys.platform != "win32":
+        return False
+    hwnd = _hwnd_of(window)
+    if not hwnd:
+        return False
+    key = id(window)
+    if key in _titlebar_busy:
+        return False       # 已经在改了, 别再进一次
+    try:
+        import ctypes
+        import ctypes.wintypes as wt
+        dwmapi = ctypes.windll.dwmapi
+        user32 = ctypes.windll.user32
+    except Exception:
+        return False
+
+    def set_dark(value):
+        v = ctypes.c_int(1 if value else 0)
+        for attr in (_DWMWA_USE_IMMERSIVE_DARK_MODE,
+                     _DWMWA_USE_IMMERSIVE_DARK_MODE_OLD):
+            try:
+                hr = dwmapi.DwmSetWindowAttribute(
+                    wt.HWND(hwnd), ctypes.c_uint(attr),
+                    ctypes.byref(v), ctypes.sizeof(v))
+            except Exception:
+                continue
+            if hr == 0:
+                return True
+        return False
+
+    _titlebar_busy.add(key)
+    try:
+        if not set_dark(on):
+            return False
+        # 让系统重画非客户区(标题栏+边框)
+        try:
+            user32.SetWindowPos(wt.HWND(hwnd), 0, 0, 0, 0, 0,
+                                _SWP_FRAMECHANGED | _SWP_NOMOVE |
+                                _SWP_NOSIZE | _SWP_NOZORDER)
+            user32.RedrawWindow(wt.HWND(hwnd), None, None,
+                                _RDW_INVALIDATE | _RDW_ERASE |
+                                _RDW_FRAME | _RDW_UPDATENOW)
+            dwmapi.DwmFlush()
+        except Exception:
+            pass
+        if refresh:
+            _refresh_caption(window)
+        return True
+    finally:
+        _titlebar_busy.discard(key)
 
 
 def resolve(name):
@@ -282,13 +417,17 @@ class Theme:
 
     # ------------------------------------------------------------------ 窗口
     def paint_window(self, window):
-        """设置窗口本身的背景(Tk/Toplevel 的 background 不归 ttk 管, 得单独设)。"""
+        """设置窗口本身的背景(Tk/Toplevel 的 background 不归 ttk 管, 得单独设)。
+
+        顺带把标题栏/边框也切成暗色: 那是 Windows 画的, 和 ttk 是两套东西。
+        """
         if window is None:
             return
         try:
             window.configure(bg=self.c["win_bg"])
         except Exception:
             pass
+        set_titlebar_dark(window, self.dark)
 
     # ------------------------------------------------------------ 下拉列表
     def _listbox_colors(self):
