@@ -10,6 +10,8 @@
 这一层不碰 Tk: 纯数据, 视图(列表)怎么画是 gui.py 的事。
 """
 
+LIMIT = 5000   # by_tag 里最多留多少条(见 _new)
+
 
 class Entry:
     """一句(中文 + 英文)。"""
@@ -84,5 +86,11 @@ class PairStore:
         ztag = f"z{self.epoch}_{uid}"
         e = Entry(xtag, ztag)
         self.entries[uid] = e
+        # by_tag 是跨轮次只增不减的(上一轮的行还要能点开复制),
+        # 不设上限的话跑一天下来内存一直涨。这里留个上限:
+        # 超了就把最早的丢掉 —— 那些行还在列表里, 只是点不动了。
+        # (正常说话量根本碰不到这个数)
+        while len(self.by_tag) >= LIMIT:
+            self.by_tag.pop(next(iter(self.by_tag)))
         self.by_tag[xtag] = e
         return e
