@@ -1046,9 +1046,22 @@ class LlamaTranslator:
                     continue
                 raise err
             except urllib.error.URLError as e:
+                # URLError 是 OSError 的子类, 所以这条必须排在下面的 OSError 前面
                 err = RuntimeError(
                     f"cannot reach llama-server at {self.base_url} ({e}). "
                     "Start llama-server first, or use --mt-backend opus."
+                )
+                if attempt < self.retries - 1:
+                    time.sleep(1.0 + attempt)
+                    continue
+                raise err
+            except OSError as e:
+                # 连上了但迟迟不出结果(读响应体超时): urllib 抛的是裸 TimeoutError,
+                # 不是 URLError —— 不单独接住的话会绕过上面的重试, 整句直接丢掉
+                # (GPU 被 ASR 抢占了的时候必然走这里)。
+                err = RuntimeError(
+                    f"llama-server 响应超时或中断 (超时 {self.timeout}s): {e}. "
+                    "GPU 可能被 ASR 抢占了, 可以调大 --llama-timeout 或改用 --mt-backend opus."
                 )
                 if attempt < self.retries - 1:
                     time.sleep(1.0 + attempt)
