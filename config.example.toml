@@ -20,6 +20,8 @@ model = "H:\\Models\\models\\firered-asr2-aed-q8_0.gguf"
 exe = ""                     # 留空 = 自动找(优先 tools/crispasr-src 编译的 CUDA 版)
 mode = "server"              # server | stream
 url = ""                     # 留空 = 自己拉起 crispasr; 填了则复用该地址
+timeout = 30.0               # 单次转写请求超时(秒)
+retries = 2                  # 转写请求失败重试次数(只对 5xx/网络错误)
 
 [mt]
 backend = "llama"            # opus | llama
