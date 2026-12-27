@@ -1,7 +1,12 @@
+# 运行环境: Python 3.12(README 里用 uv venv .venv --python 3.12 建)
+#
+# huggingface_hub 只在 tools/fetch_models.ps1 下 TTS 音色时用到,
+# 跑 pipeline 本身不需要 —— 但装依赖时一起装上, 省得下模型那步再报错。
 sherpa-onnx==1.13.8
-numpy==2.5.5
+numpy==2.5.6
 sounddevice==0.5.6
 torch==2.15.0
 transformers==5.27.1
 sentencepiece==0.2.3
 sacremoses==0.2.0
+huggingface_hub==2.7.0
