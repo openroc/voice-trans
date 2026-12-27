@@ -87,7 +87,7 @@ class App:
         self.log = None             # 日志窗口里的 Text(窗口没开时是 None)
         self.log_win = None         # 日志窗口(Toplevel)
         self.pairs = None             # 中英对照(Text, 自己按宽度折行)
-        self._evt_err_shown = False  # 事件读失败只报一次
+        self._evt_err_shown = False  # 事件读失败只报一次(每轮重置)
         self._hint_job = None       # 提示文字的复位定时器
 
         self._build()
@@ -719,6 +719,7 @@ class App:
             return
 
         self.pair_model.new_round()   # 新一轮: 句子 id 重新从 1 开始
+        self._evt_err_shown = False    # 新一轮重新允许报一次"读事件文件出错"
         try:
             self.session.start(cfg)
         except OSError as e:
