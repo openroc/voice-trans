@@ -81,11 +81,118 @@ def load_config(path=CONFIG_PATH):
         return cfg, None
     try:
         with open(path, "rb") as f:
-            data = tomllib.load(f)
-    except (OSError, tomllib.TOMLDecodeError) as e:
+            raw = f.read()
+        # utf-8-sig: 有 BOM 就剥掉(Windows 记事本另存为会带 BOM, 带 BOM 的
+        # TOML tomllib 直接报 "Invalid statement", 整份配置会被悄悄丢掉)
+        data = tomllib.loads(raw.decode("utf-8-sig"))
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as e:
         return cfg, f"配置读不了({e}), 已用默认值"
     _merge(cfg, data)
+    problems = validate(cfg)
+    if problems:
+        return cfg, ("配置里有几项不对, 已按默认值处理: " + "; ".join(problems))
     return cfg, None
+
+
+# 取值只有这几个的字段(写错了就退回默认值)
+_ENUMS = {
+    ("asr", "backend"): ("sherpa", "firered"),
+    ("asr", "firered", "mode"): ("server", "stream"),
+    ("mt", "backend"): ("opus", "llama"),
+    ("mt", "mode"): ("completion", "chat"),
+}
+
+_BAD = object()
+
+
+def _coerce(value, default):
+    """把配置里的值收敛成默认值的类型; 收不回来返回 _BAD.
+
+    为什么要: 手改 config.toml 写错时, 要么按默认值跑, 要么给一句人话,
+    而不是跑到一半抛一个裸的 ValueError。
+    """
+    if isinstance(default, bool):
+        return value if isinstance(value, bool) else _BAD
+    if isinstance(default, int):
+        # bool 是 int 的子类, 但 "true" 不该当 1 用
+        if isinstance(value, bool) or not isinstance(value, int):
+            return _BAD
+        return value
+    if isinstance(default, float):
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return _BAD
+        return float(value)
+    if isinstance(default, str):
+        return value if isinstance(value, str) else _BAD
+    if isinstance(default, list):
+        if not isinstance(value, list):
+            return _BAD
+        return [str(x) for x in value]
+    if default is None:
+        # 默认是 None 的字段是"可空的数字"(设备号/时长)
+        if value is None:
+            return None
+        if isinstance(value, bool):
+            return _BAD
+        if isinstance(value, (int, float)):
+            return value
+        if isinstance(value, str):
+            s = value.strip()
+            if not s:
+                return None
+            try:
+                return int(s)
+            except ValueError:
+                pass
+            try:
+                return float(s)
+            except ValueError:
+                return _BAD
+        return _BAD
+    return _BAD
+
+
+def validate(cfg, defaults=None):
+    """把配置里类型/取值不对的字段按默认值修正, 返回问题描述列表(空 = 全对).
+
+    在 cfg 上就地改。
+    """
+    defaults = defaults or DEFAULTS
+    problems = []
+
+    def walk(node, def_node, path):
+        for k, dv in def_node.items():
+            p = path + (k,)
+            if isinstance(dv, dict):
+                sub = node.get(k)
+                if not isinstance(sub, dict):
+                    if sub is not None:
+                        problems.append(f"{'.'.join(p)} 应该是表, 已用默认值")
+                    node[k] = _deep_copy(dv)
+                else:
+                    walk(sub, dv, p)
+                continue
+            if k not in node:
+                node[k] = _deep_copy(dv)
+                continue
+            v = node[k]
+            new = _coerce(v, dv)
+            if new is _BAD:
+                problems.append(f"{'.'.join(p)} = {v!r} 不对, 已用默认值 {dv!r}")
+                node[k] = _deep_copy(dv)
+            else:
+                if new != v and not (isinstance(new, (int, float))
+                                    and isinstance(v, (int, float)) and new == v):
+                    problems.append(f"{'.'.join(p)} = {v!r} 已按默认值的类型转成 {new!r}")
+                node[k] = new
+            allowed = _ENUMS.get(p)
+            if allowed is not None and node[k] not in allowed:
+                problems.append(
+                    f"{'.'.join(p)} = {node[k]!r} 不在 {allowed} 里, 已用默认值 {dv!r}")
+                node[k] = _deep_copy(dv)
+
+    walk(cfg, defaults, ())
+    return problems
 
 
 def _merge(dst, src):
