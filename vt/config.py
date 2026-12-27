@@ -353,26 +353,31 @@ def args_to_cli(ns):
     argv += ["--vad-threshold", str(ns.vad_threshold)]
     argv += ["--mic-gate-rms", str(ns.mic_gate_rms)]
     argv += ["--mt-backend", ns.mt_backend]
-    if ns.mt_backend == "llama":
-        argv += ["--llama-url", ns.llama_url]
-        argv += ["--llama-timeout", str(ns.llama_timeout)]
-        argv += ["--mt-mode", ns.mt_mode]
-        argv += ["--mt-max-tokens", str(ns.mt_max_tokens)]
-        if ns.mt_thinking:
-            argv += ["--mt-thinking"]
+    # llama/firered 这两组参数一律传下去, 不按当前后端门控。
+    # 原因: 命令行改后端(比如 vt-cli.ps1 -- --mt-backend llama)时, 配置里
+    # 同组的值不能被丢掉, 否则会静默回落成 pipeline.py 的默认值(实测:
+    # 配置里写的 llama_url 被丢掉, 变成 8090)。pipeline 的 choices 不依赖
+    # 后端, 多传无害。
+    if ns.llama_url:
+        argv += ["--llama-url", str(ns.llama_url)]
+    argv += ["--llama-timeout", str(ns.llama_timeout)]
+    argv += ["--mt-mode", ns.mt_mode]
+    argv += ["--mt-max-tokens", str(ns.mt_max_tokens)]
+    if ns.mt_thinking:
+        argv += ["--mt-thinking"]
     if ns.latency_csv:
         argv += ["--latency-csv", str(ns.latency_csv)]
     if getattr(ns, "log_file", None):
         argv += ["--log-file", str(ns.log_file)]
     argv += ["--tts-model-dir", ns.tts_model_dir]
     argv += ["--asr-backend", ns.asr_backend]
-    if ns.asr_backend == "firered":
-        argv += ["--firered-model", ns.firered_model]
-        if ns.firered_exe:
-            argv += ["--firered-exe", ns.firered_exe]
-        argv += ["--firered-mode", ns.firered_mode]
-        if ns.firered_url:
-            argv += ["--firered-url", ns.firered_url]
+    if ns.firered_model:
+        argv += ["--firered-model", str(ns.firered_model)]
+    if ns.firered_exe:
+        argv += ["--firered-exe", str(ns.firered_exe)]
+    argv += ["--firered-mode", ns.firered_mode]
+    if ns.firered_url:
+        argv += ["--firered-url", str(ns.firered_url)]
     argv += ["--threads", str(ns.threads)]
     return argv
 
