@@ -13,6 +13,12 @@ import json
 class EventReader:
     """增量读事件文件: 记住读到哪了, 剩下的半行留着等下次。"""
 
+    # 一次最多读这么多字节(约 400 条事件)。积压再多也一次只处理这么多,
+    # 不然界面会被一次几千条事件卡住(泵是定时跑的, 卡住就什么都不刷新了)。
+    MAX_BYTES = 16 * 1024
+    # 攒着的半行超过这个大小就当坏行丢掉(防止一个没有换行的坏行把内存吃光)
+    MAX_BUF = 1024 * 1024
+
     def __init__(self, path=None):
         self.path = path
         self._pos = 0
@@ -31,13 +37,16 @@ class EventReader:
         try:
             with open(self.path, "rb") as f:
                 f.seek(self._pos)
-                data = f.read()
+                data = f.read(self.MAX_BYTES)
                 self._pos = f.tell()
         except OSError:
             return []          # 文件还没建出来 / 刚被删了: 等下一轮
         if not data:
             return []
         self._buf += data
+        if len(self._buf) > self.MAX_BUF:
+            # 一行都没断开: 这行是坏的, 丢掉它重新对齐
+            self._buf = self._buf[self._buf.rfind(b"\n") + 1:]
         out = []
         while b"\n" in self._buf:
             line, self._buf = self._buf.split(b"\n", 1)
