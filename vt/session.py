@@ -157,7 +157,7 @@ class Session:
                 except OSError as e:
                     self.log(f"写停止信号失败: {e}", "warn")
             if not self.ready:
-                self.log(f"还在初始化, 等它加载完再停(最多 {wait}s)" % wait, "warn")
+                self.log(f"还在初始化, 等它加载完再停(最多 {wait}s)", "warn")
             if wait_for(proc, wait, pump):
                 self.log(f"已退出 (code={proc.returncode})")
                 return
