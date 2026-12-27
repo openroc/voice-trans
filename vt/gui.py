@@ -15,8 +15,10 @@
 - 配置(设备/后端/参数)落盘到 config.toml, 下次打开沿用上次。
 """
 import os
+import queue
 import re
 import sys
+import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
@@ -73,6 +75,9 @@ class App:
         self._quit_started = False   # 退出流程已经在跑(别再来一遍)
         self._stopping = False       # 停止流程已经在跑
         self._quit_after_stop = False  # 停止期间点了「退出」-> 停完再退
+        self._bg = queue.Queue()     # 后台线程跑出来的结果(体检/启动 llama-server)
+        self._doctor_busy = False
+        self._llama_busy = False
         self.tray = None
         # 下面三样是"模型层"(vt/logbuf.py, vt/pairs.py, vt/session.py),
         # 这里只负责把它们的样子画到窗口上
@@ -574,24 +579,75 @@ class App:
         return f"{idx} (设备不存在)"
 
     def do_doctor(self):
+        """体检: 放后台线程跑。
+
+        体检要查设备/端口/模型/网络, 实测要 5 秒; 在界面线程里跑的话这 5 秒
+        界面是僵的(按钮点不动、窗口拖不动)。后台线程把结果丢进队列,
+        界面线程在泵里取出来显示。
+        """
         cfg = self.collect()
-        self._log("—— Doctor ——")
-        try:
-            checks = doc.run_checks(cfg)
-        except Exception as e:
-            self._log(f"预检异常: {e}", "err")
+        if self._doctor_busy:
+            self._log("体检还在跑, 等它跑完", "warn")
             return
-        for c in checks:
-            self._log(f"[{doc.LEVEL_LABEL[c.level]}] {c.name}: {c.detail}",
-                      None if c.level == doc.OK else c.level)
-            if c.hint and c.level != doc.OK:
-                self._log(f"        -> {c.hint}", "warn")
+        self._doctor_busy = True
+        self._log("—— Doctor ——(后台线程, 要几秒)")
+
+        def work():
+            try:
+                checks = doc.run_checks(cfg)
+                payload = ("doctor", checks)
+            except Exception as e:
+                payload = ("doctor_error", str(e))
+            self._bg.put(payload)
+
+        threading.Thread(target=work, daemon=True).start()
 
     def start_llama(self):
+        """启动 llama-server: 一样放后台(要等模型加载, 实测能到 90 秒)。"""
         cfg = self.collect()
-        self._log("正在拉起 llama-server …")
-        ok, detail = __import__("vt.llamactl", fromlist=["llamactl"]).start_llama(cfg)
-        self._log(("OK   " if ok else "ERR  ") + detail, None if ok else "err")
+        if self._llama_busy:
+            self._log("正在拉起 llama-server, 等它", "warn")
+            return
+        self._llama_busy = True
+        self._log("正在拉起 llama-server …(后台线程)")
+
+        def work():
+            try:
+                ok, detail = __import__("vt.llamactl", fromlist=["llamactl"]).start_llama(cfg)
+                payload = ("llama", (ok, detail))
+            except Exception as e:
+                payload = ("llama_error", str(e))
+            self._bg.put(payload)
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _drain_bg(self):
+        """取后台线程跑出来的结果, 在界面线程里显示(后台线程不碰 Tk)。"""
+        while True:
+            try:
+                kind, payload = self._bg.get_nowait()
+            except queue.Empty:
+                return
+            try:
+                if kind == "doctor":
+                    self._doctor_busy = False
+                    for c in payload:
+                        self._log(f"[{doc.LEVEL_LABEL[c.level]}] {c.name}: {c.detail}",
+                                  None if c.level == doc.OK else c.level)
+                        if c.hint and c.level != doc.OK:
+                            self._log(f"        -> {c.hint}", "warn")
+                elif kind == "doctor_error":
+                    self._doctor_busy = False
+                    self._log(f"预检异常: {payload}", "err")
+                elif kind == "llama":
+                    self._llama_busy = False
+                    ok, detail = payload
+                    self._log(("OK   " if ok else "ERR  ") + detail, None if ok else "err")
+                elif kind == "llama_error":
+                    self._llama_busy = False
+                    self._log(f"启动 llama-server 出错: {payload}", "err")
+            except Exception as e:
+                self._log(f"处理后台结果出错: {e}", "err")
 
     def save_config(self):
         self.cfg = self.collect()
@@ -1026,6 +1082,8 @@ class App:
             # 光有子进程输出才刷是不够的: 启动时那几行(配置路径/Python/托盘就绪)
             # 会一直挂着刷不出来, 日志框看着是空的
             self._flush_log()
+            # 后台线程(体检/启动 llama-server)的结果, 在界面线程里显示
+            self._drain_bg()
             try:
                 for obj in self.session.read_events():
                     self._on_event(obj)
