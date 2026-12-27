@@ -805,12 +805,20 @@ class JobQueue:
             self.q.appendleft((self.gen, zh, meta))
             return True
 
-    def bump(self):
-        """打断: gen++, 队列里的句子全部盖新 gen(保持在原位, 不丢). 返回队里几句."""
+    def bump(self, extra=None):
+        """打断: gen++, 队列里的句子全部盖新 gen(保持在原位, 不丢). 返回队里几句.
+
+        extra: 在同一把锁里顺手做的事(比如置打断标志)。
+        必须和 gen++ 放在同一把锁里: worker 取任务时会在同一把锁里清打断标志,
+        分开做会出现"刚被清掉又置上"的竞态 —— 结果是下一条**新**句被误判成
+        "被打断"而丢掉。
+        """
         with self.lock:
             self.gen += 1
             g = self.gen
             self.q = collections.deque((g, zh, meta) for _, zh, meta in self.q)
+            if extra is not None:
+                extra()
             return len(self.q)
 
     def clear(self):
@@ -1734,8 +1742,8 @@ def run_live(args):
             nonlocal barge_reported
             # 先让旧 generation 失效, 再中断输出, 避免 worker 处理到已出队的过期任务
             # 注意: 不清队列 —— 排队没播的句子要留着, 等播完继续播
-            kept = jobs.bump()
-            interrupt.set()
+            # gen++ 和 interrupt.set() 必须在同一把锁里(见 JobQueue.bump 的说明)
+            kept = jobs.bump(extra=interrupt.set)
             s = current_out.get("stream")
             if s is not None:
                 try:
