@@ -23,7 +23,8 @@
 本机实测（GTX 1080 + MiniCPM5-2B Q4_K_M）：实时模式从「停口」到「听见英文」约 **3.2~3.5s**，
 其中端点等待 1.2s 是最大的一块。详见 [分环节延时评估](#分环节延时评估)。
 
-代码怎么分层、谁依赖谁、界面和 `pipeline.py` 之间有哪些约定，见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
+代码怎么分层、谁依赖谁、界面和 `pipeline.py` 之间有哪些约定，见
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
 
 <p align="center">
   <img src="screenshots/Screenshot-vt-0.jpg" width="720" alt="vt 主界面：左边参数页签（ASR / 翻译 / 音频 / TTS），右边中英对照">
@@ -39,11 +40,14 @@
 
 - [环境准备](#环境准备) · [快速开始](#快速开始)
 - [图形界面 vt-gui](#图形界面-vt-gui) · [命令行 vt-cli](#命令行-vt-cli)
-- [命令行参数速查](#命令行参数速查) · [文件结构](#文件结构)
+- [命令行参数速查](#命令行参数速查)
 - [实时模式行为](#实时模式行为) · [ASR 后端](#asr-后端) · [GPU 翻译方案](#gpu-翻译方案)
 - [输出到虚拟麦克风](#输出到虚拟麦克风)
 - [实测数据](#实测数据) · [分环节延时评估](#分环节延时评估)
-- [已知限制](#已知限制) · [版本坑](#版本坑) · [改动记录](#改动记录)
+- [已知限制](#已知限制) · [文档](#文档)
+
+> 这份 README 只讲**软件功能和怎么用**。代码怎么分层、跨进程的约定、改代码时
+> 要注意的坑，都在 [docs/](docs/) 里。
 
 ## 环境准备
 
@@ -202,9 +206,6 @@ Invoke-WebRequest -Uri https://hf-mirror.com/csukuangfj/vad/resolve/main/silero_
 默认是**全 CPU**（sherpa 识别 + opus-mt 翻译）；想要更准、更快就切到 GPU 路线
 （`--asr-backend firered` + `--mt-backend llama`），见下面「ASR 后端」「GPU 翻译方案」。
 
-> `tools\test_units.py` 覆盖切句边界、转写重试、CSV 延时字段、TTS 告警、界面逻辑等，
-> 改完代码先跑它。
-
 ## 图形界面 vt-gui
 
 不想记一串命令行参数的话用 `vt`：一个窗口管住「选参数 → 启停 → 看日志」，
@@ -256,7 +257,7 @@ Invoke-WebRequest -Uri https://hf-mirror.com/csukuangfj/vad/resolve/main/silero_
 - **停止**：界面点停止会写一个停止信号文件，`pipeline.py` 看到后走正常的清理路径
   （收掉 crispasr、释放声卡），实测运行阶段 0.7s 内干净退出；启动阶段（模型还在加载）
   要多等它加载完，最长 25s。只有在它不响应时才会退回强杀——这时它来不及清自己的
-  crispasr，工具会顺着祖先链把这次拉起来的那个收掉。
+  crispasr，工具会顺手把这次拉起来的那个收掉。
 - **退出**：关窗口（X）只是收进托盘，链路继续跑；要结束整个程序点界面右上角的
   「退出」按钮（或托盘右键菜单里的「退出」）。它走的是和「停止」一样的干净路径：
   先写停止信号文件让 `pipeline.py` 自己收尾（收 crispasr、释放声卡），再收掉托盘图标、销毁窗口。
@@ -270,11 +271,11 @@ Invoke-WebRequest -Uri https://hf-mirror.com/csukuangfj/vad/resolve/main/silero_
   翻译失败（空译文）时显示原因并标红。
   列表跨轮次保留：重新点「开始」之后，上一轮的句子还在列表里，也照样能点开复制
   （目前没有「清空」按钮，要清得重开工具）。
-  - 配对不是靠日志文本猜的：`pipeline.py` 另开一条结构化事件通道
-    （`--event-file <path>`，一行一个 JSON），界面按句子的 id 配对。
+  - 配对靠句子的 id，不靠日志文本猜：核心链路另开一条结构化事件通道
+    （`--event-file <path>`，一行一个 JSON），界面按 id 配中英。
     抢话补播会让同一句中文出现两次英文，空译文又会少一条英文，
-    只看日志文本配一定错位。
-  - 事件文件跟人看的日志（stdout / 日志文件）完全分开，机器可读的行不混进日志。
+    只看日志文本配一定错位。事件文件跟人看的日志完全分开，
+    机器可读的行不混进日志。
 - **窗口大小会记住**：退出时把窗体的大小/位置和左右分隔线的位置写进 `config.toml`
   的 `[ui]` 段，下次启动自动恢复（左侧配置和右侧中英对照会按上次的窗体大小排布）。
   - 位置跑到别的屏幕/分辨率上去了就只保留大小，窗口不会开在看不见的地方。
@@ -311,19 +312,9 @@ Invoke-WebRequest -Uri https://hf-mirror.com/csukuangfj/vad/resolve/main/silero_
 - 已知差别：深色下控件是 `clam` 的外观，滚动条、输入框边角跟 Windows 原生
   （`vista`）不完全一样。
 - **窗口标题栏、边框、最小化/最大化/关闭按钮也跟着变**：这些是 Windows 自己画的
-  （DWM），ttk 管不到，程序得单独跟系统说一声（`DWMWA_USE_IMMERSIVE_DARK_MODE`）。
-  说完了还得让系统把标题栏重画一遍，否则要等窗口被激活才换颜色。
-  窗口最大化时这招用不上（改不了大小），标题栏会等恢复成普通窗口时才变。
+  （DWM），程序得单独跟系统说一声。窗口最大化时这招用不上，标题栏会等恢复成
+  普通窗口时才变。
 - 配色集中写在 `vt/theme.py`，想自己调色板改那里的 `PALETTES` 就行。
-
-### 实现备注（别踩的坑）
-
-- 双击 `vt-gui.cmd` 只弹界面、不留黑色控制台窗口：靠 `vt/launcher.py` 用 `CREATE_NO_WINDOW`
-  拉起 GUI —— **不能**改回 `start .venv\Scripts\pythonw.exe`，那个 `pythonw.exe` 是 uv 的
-  转发器，PE 子系统其实是「控制台」而不是 GUI，`start` 它会分配一个可见控制台，
-  黑窗口会一直挂到界面退出。
-- 其它实现上的坑（托盘事件码、`tk.Text` 折行、日志框的 `disabled` 状态等）记在
-  [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) 里。
 
 ## 命令行 vt-cli
 
@@ -402,45 +393,6 @@ Invoke-WebRequest -Uri https://hf-mirror.com/csukuangfj/vad/resolve/main/silero_
 > 表里的默认值是 `pipeline.py` 的。界面（`config.toml`）有两处故意不一样：`alert_wav`
 > 默认给了素材路径、`alert_delay` 默认 1.0 秒 —— 但提示音默认是**关**的，不影响行为。
 > 两边默认值由单测 `test_config_defaults_match_poc` 对着看，漏改会红。
-
-## 文件结构
-
-```text
-voice-trans/
-  pipeline.py             # 核心链路(也能直接命令行跑)
-  model_paths.py          # 模型/运行时文件的路径规则(pipeline.py 和 vt/ 共用)
-  vt-cli.ps1              # 命令行前台入口(参数跟界面共用 config.toml)
-  vt-gui.cmd              # 双击打开图形界面(不留黑窗口)
-  vt/                     # 小工具: 图形界面 / 预检 / 配置
-    gui.py                #   界面(Tk)
-    session.py            #   子进程生命周期(起停 pipeline.py)
-    events.py pairs.py logbuf.py   # 事件读取 / 中英配对 / 日志缓冲
-    config.py doctor.py llamactl.py clipboard.py tray.py
-    assets/vt.ico         #   窗口 + 托盘图标
-    assets/alert.wav      #   提示音素材
-  docs/                   # 文档
-    ARCHITECTURE.md       #   分层与依赖关系(改代码前扫一眼)
-  requirements.txt
-  config.example.toml     # 配置示例(复制成 config.toml 再改)
-  screenshots/            # README 里那两张界面截图
-  models/                 # 全部要自己下(不入库), 见「环境准备」
-    asr/                  # encoder.int8.onnx, decoder.int8.onnx, tokens.txt
-    mt/                   # opus-mt-zh-en
-    vad/silero_vad.onnx   # firered 后端切句用
-    tts/vits-piper-en_US-lessac-medium/   # 女声(默认)
-    tts/vits-piper-en_US-ryan-medium/     # 男声(本机在用)
-    mt-gguf/              # llama 后端用的 GGUF(可选)
-    fireRed/              # firered 后端用的 GGUF(可选)
-  tools/
-    fetch_models.ps1      # 按「环境准备」那一节把模型/运行时下齐
-    test_units.py         # 离线单元测试
-    bench_*.py            # 跑分脚本(延时/收句延迟)
-    check_mt_behavior.py  # 翻译行为回归(会不会"回答问题")
-    make_icon.py          # 生成 vt.ico
-    build_cuda.bat        # 编译 CrispASR 的 CUDA 版
-    kill_crispasr.ps1     # 清理残留的 crispasr 进程
-  .venv/
-```
 
 ## 实时模式行为
 
@@ -761,78 +713,13 @@ $env:VT_MT_BACKEND='llama'   # 想测 opus 就设成 opus
 - **残留的 crispasr 进程**：每个 server 约占 1.4GB 显存，异常退出可能留下残余，表现为 CUDA OOM / `[WinError 10054]`。从界面停止时，工具会把这次拉起来的 crispasr 一起收掉（只认祖先链里是自己那个的，不动手工起的）；`vt-cli.ps1` 那条路仍可能留下残余，清理用 `.\tools\kill_crispasr.ps1`（手动确认，不自动杀）。
 - **界面侧的小限制**：中英对照列表跨轮次保留、没有「清空」按钮（要清得重开工具）；日志窗口的大小不记忆；分隔线位置记的是像素（改了窗口大小会按比例重新分配）。
 
-## 版本坑
+## 文档
 
-- `sherpa-onnx 2.0.x` 对这个 Piper 模型会报 `phoneme_codepoints is empty...`，当前锁 `1.13.8`。
-- Windows 自带 `tar` 解压 bz2 可能失败，TTS 模型用 `huggingface_hub.snapshot_download` 下载。
+README 只讲功能和用法，别的在 [docs/](docs/) 里：
 
-## 改动记录
-
-### 2026-12-27：问题清单清扫（31 个提交）
-
-把代码通读了一遍，列出还没处理的问题清单，然后逐条修、每条配用例。
-
-**日常会踩到的**
-
-- 停止时把这次拉起来的 crispasr 一起收掉（顺着祖先链找，只认自己那个，不误杀手工起的）
-- 体检不再误报：端口被占但 llama-server 在跑 → OK；被别的程序占着 → 警告
-- 体检遇到写坏的设备号（`audio.mic = "abc"`）不再整个崩掉
-- `python -m vt run` 可以透传参数了：`python -m vt run --barge-in --endpoint-silence 0.8`
-- FireRed 的超时/重试不再是死字段（`asr.firered.timeout` / `retries`）
-- llama-server 的日志名跟着配置的端口走（不再一律叫 `llama_server_8090.log`）
-- `requirements.txt` 补上 `huggingface_hub`（`fetch_models.ps1` 下 TTS 音色要用）
-
-**正确性**
-
-- 砍复读时保留原文的大小写和标点（以前整句变全小写、逗号句号全没）
-- 延时 CSV 改用标准 csv 格式（一句带引号的英文以前能毁掉整行）
-- TTS 输出重采样带上状态（同一句各块连着算，块边界不再「咔哒」）
-- 半双工丢掉的块也推进重采样状态（恢复后不再错位）
-- `read_wav` 不用 assert（`python -O` 下断言会被跳过，格式不对会静默走错路径）
-- 退出码能区分成败（出错给 1，Ctrl+C 给 130）
-- 预热失败不再静默吞异常（会打日志说明「第一句可能会慢几秒」）
-
-**资源 / 界面**
-
-- 剪贴板失败路径不再漏内存（`GlobalAlloc` 的块会还回去）
-- 中英对照的 `by_tag` 加上限（不再无限涨内存）
-- 每轮重置「读事件出错」的提示标志（以前第一轮报过就永远静默）
-- `resolve_path` 展开 `~` 和盘符相对路径
-
-**脚本 / 文档**
-
-- `fetch_models.ps1`：PS 5.1 上加 TLS 1.2 和 `-UseBasicParsing`；`-Force` 会连着重新解压
-- 停止流程的说明改成实际的四级顺序（信号文件 → CTRL_BREAK → terminate → kill）
-- `run_live` 里的时间常量起了名（不再散着写 0.05 / 0.25 / 1.0）
-- 配置默认值两份拷贝这件事写进文档，并让单测真正盯住两边一致
-
-单测从 269 项加到 **307 项**（新增 38 项，上面每一条都有用例）。
-
-### 2026-12-27：界面主题（浅色 / 深色）
-
-- 工具栏加了「主题」下拉：浅色 / 深色 / 跟随系统，选完立刻生效并存进
-  `config.toml` 的 `[ui] theme`。
-- 新增 `vt/theme.py`：两套配色（亮色沿用 Windows 原生 `vista` 外观，一行不改；
-  暗色是 GitHub Dark 那套），切换逻辑、下拉列表配色都在这里。
-- 暗色下把几个容易漏的地方也补上了：ttk 下拉列表（是经典 Tk listbox，
-  `option_add` 管不着，得单独找出来改）、滚动条的 disabled 状态（没内容时
-  会退回 clam 默认色，留一条灰杠）、日志窗口和中英对照的标签配色。
-- 单测从 307 项加到 **337 项**（新增 30 项）。
-
-### 2026-12-27：窗口标题栏也跟着主题变
-
-- 上一条做完发现还有个漏网的：界面暗了，**窗口标题栏、边框、最小化/最大化/关闭
-  按钮还是白的**。这些是 Windows 自己画的（DWM），ttk 样式表管不到。
-- 修法在 `vt/theme.py`：
-  - 跟系统说「这个窗口用暗色画标题栏」（`DWMWA_USE_IMMERSIVE_DARK_MODE`，
-    Windows 10 2004 以后有效，老版本再试一次旧属性号）；
-  - 再让系统把非客户区重画一遍（`SetWindowPos` 的 `FRAMECHANGED` +
-    `RedrawWindow` 的 `RDW_FRAME`，少了 `RDW_FRAME` 只会重画客户区，标题栏照旧白）；
-  - 最后改一下窗口大小再改回来 —— 光设属性不管用，系统手上那张标题栏还是上次
-    画的，得让它重画一次才换颜色（用户基本看不出来，只宽了 1 个像素又缩回去）。
-- 窗口刚显示出来（`<Map>`）时也得说一次：刚建好的时候系统还没把外壳窗口画出来，
-  这时候说它听不见。
-- 窗口最大化时改不了大小，这招用不上，标题栏会等恢复成普通窗口时才变；
-  为了换个颜色把用户的窗口换来换去会一直闪，不划算。
-- 单测从 337 项加到 **347 项**（新增 10 项）。
+| 文档 | 管什么 |
+|---|---|
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | 代码怎么分层、谁依赖谁、界面和 `pipeline.py` 之间的约定、改代码时要避开的坑 |
+| [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) | 开发环境、单测、tools 脚本速查、版本钉死 |
+| [docs/CHANGELOG.md](docs/CHANGELOG.md) | 改动记录（什么时候改了什么） |
 
