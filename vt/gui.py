@@ -10,8 +10,10 @@
 实现要点:
 - 核心链路不动: 界面只是拼出 pipeline.py 的命令行, 用子进程跑(音频/声卡/模型都在那边,
   崩了也不拖死窗口), 日志实时读回来显示。
-- 停止用 CTRL_BREAK: pipeline.py 已有 KeyboardInterrupt 清理路径(会收掉 crispasr),
-  所以先温和停, 几秒不退再 terminate/kill 兜底。
+- 停止分四级, 逐级加码(见 vt/session.py 的 stop()):
+  停止信号文件 -> CTRL_BREAK -> terminate -> kill。
+  第一级是主路径: pipeline.py 看到信号文件就走自己的 finally 清理
+  (收掉 crispasr、释放声卡), 比发信号更干净。
 - 配置(设备/后端/参数)落盘到 config.toml, 下次打开沿用上次。
 """
 import os
