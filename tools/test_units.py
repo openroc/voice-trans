@@ -897,6 +897,205 @@ def test_dev_label_parse():
     check("非法输入不炸", gui._dev_parse("abc") is None)
 
 
+def test_output_sink_reuses_one_stream():
+    """输出流整场只开一次: 第二次 open 只是复用, 打断用 abort, 结束才 close"""
+    opened = []
+
+    class FakeOut:
+        def __init__(self):
+            self.starts = 0
+            self.aborts = 0
+            self.stops = 0
+            self.closes = 0
+            self.writes = 0
+
+        def start(self):
+            self.starts += 1
+
+        def write(self, data):
+            self.writes += 1
+
+        def abort(self):
+            self.aborts += 1
+
+        def stop(self):
+            self.stops += 1
+
+        def close(self):
+            self.closes += 1
+
+    def opener(device, sr):
+        s = FakeOut()
+        opened.append(s)
+        return s, 22050, 1
+
+    sink = pipeline.OutputSink(opener, device=7, preferred_sr=22050)
+    s1, sr, ch = sink.open()
+    check("第一次 open 真的开了流", len(opened) == 1, str(len(opened)))
+    s2, _, _ = sink.open()
+    check("第二次 open 不新开流", s2 is s1 and len(opened) == 1, str(len(opened)))
+    check("复用时会把流重新拉起来", s1.starts >= 1, str(s1.starts))
+
+    sink.abort()
+    check("打断会 abort 掉声卡里没播完的", s1.aborts == 1, str(s1.aborts))
+    sink.abort()
+    check("重复打断也安全", s1.aborts == 2, str(s1.aborts))
+
+    sink.close()
+    check("结束时关掉流", s1.closes == 1 and s1.stops == 1, f"{s1.closes}/{s1.stops}")
+    sink.close()
+    check("重复 close 也安全", s1.closes == 1, str(s1.closes))
+
+
+def test_synth_with_sink_keeps_stream_open():
+    """给了 sink 就不该每句开关一次流(流是整场共用的)"""
+    t = pipeline.Tts.__new__(pipeline.Tts)      # 不真的加载模型
+    t.tts = None
+    t.sample_rate = 22050
+    t.alert_wav = None
+    t.alert_delay = 0.0
+    t._alert = None
+
+    class FakeOut:
+        def __init__(self):
+            self.writes = 0
+            self.closed = 0
+            self.aborted = 0
+
+        def start(self):
+            pass
+
+        def write(self, data):
+            self.writes += 1
+
+        def abort(self):
+            self.aborted += 1
+
+        def stop(self):
+            pass
+
+        def close(self):
+            self.closed += 1
+
+    class FakeTts:
+        sample_rate = 22050
+
+        def generate(self, text, sid=0, speed=1.0, callback=None):
+            import numpy as np
+            callback(np.zeros(100, dtype=np.float32), 1.0)
+
+    t.tts = FakeTts()
+    out = FakeOut()
+    sink = pipeline.OutputSink(lambda device, sr: (out, 22050, 1))
+    t.synth("Hello there.", play=True, sink=sink)
+    check("用 sink 合成时流没有被关掉", out.closed == 0, str(out.closed))
+    check("内容确实写出去了", out.writes >= 1, str(out.writes))
+    t.synth("Hello again.", play=True, sink=sink)
+    check("第二句还是同一个流(没有重开)", out.closed == 0 and out.writes >= 2,
+          f"closed={out.closed} writes={out.writes}")
+
+
+def test_job_queue_take_wakes_immediately():
+    """worker 在 take() 里等着的时候, 一来句子要立刻醒(不能等 50ms 轮询)"""
+    jq = pipeline.JobQueue()
+    got = []
+
+    def worker():
+        item = jq.take(timeout=5.0)
+        got.append(item)
+
+    th = threading.Thread(target=worker, daemon=True)
+    th.start()
+    time.sleep(0.15)                     # 让 worker 先睡下
+    t0 = time.perf_counter()
+    jq.put("新句子", {})
+    th.join(timeout=3.0)
+    spent = time.perf_counter() - t0
+    check("取到了新句子", len(got) == 1 and got[0][1] == "新句子", str(got))
+    check("醒来不用等轮询那一圈(50ms)", spent < 0.05, f"{spent * 1000:.1f}ms")
+
+
+def test_audio_queue_is_bounded():
+    """麦克风队列满了要丢最老的块(延迟有界), 不能无限涨"""
+    q = queue.Queue(maxsize=3)
+    warned = []
+    for i in range(3):
+        pipeline._enqueue_audio(q, np.array([i], dtype=np.float32))
+    check("没满的时候不丢", q.qsize() == 3 and not warned, str(q.qsize()))
+    dropped = pipeline._enqueue_audio(q, np.array([3], dtype=np.float32),
+                                      warn=lambda: warned.append(1))
+    check("满了之后丢最老的块", dropped and q.qsize() == 3, str(q.qsize()))
+    check("丢的是最老的那个", q.get_nowait()[0] == 1, str(q.get_nowait()))
+    check("提示只给一次", len(warned) == 1, str(warned))
+
+
+def test_event_reader_reads_in_bounded_chunks():
+    """事件积压再多, 一次也不能读太多(不然界面会被一次几千条事件卡住)"""
+    sys.path.insert(0, os.path.join(ROOT, "vt"))
+    from vt import events as evmod
+    d = tempfile.mkdtemp()
+    path = os.path.join(d, "events.jsonl")
+    with open(path, "w", encoding="utf-8") as f:
+        for i in range(5000):
+            f.write('{"t": "zh", "id": %d, "zh": "句子%d"}\n' % (i, i))
+    r = evmod.EventReader(path)
+    first = r.read()
+    check("一次读到的条数有上限", len(first) <= 500, str(len(first)))
+    check("读到的是最前面的", first and first[0]["id"] == 0, str(first[:1]))
+    # 分几次读完, 一条都不能少
+    total = list(first)
+    for _ in range(50):
+        more = r.read()
+        if not more:
+            break
+        total.extend(more)
+    check("分几次能读完所有事件", len(total) == 5000, str(len(total)))
+    check("顺序没乱", total[-1]["id"] == 4999, str(total[-1]))
+
+
+def test_doctor_runs_in_background():
+    """体检要放后台: 点完立刻返回, 结果由泵在界面线程里显示"""
+    try:
+        import tkinter as tk
+    except ImportError:
+        print("skip 界面冒烟: 没装 tkinter")
+        return
+    try:
+        root = tk.Tk()
+    except Exception as e:
+        print(f"skip 界面冒烟: 建不了窗口({e})")
+        return
+    sys.path.insert(0, os.path.join(ROOT, "vt"))
+    from vt import gui
+    from vt import doctor as doc
+    app = gui.App(root, config_path=os.path.join(tempfile.mkdtemp(), "config.toml"),
+                  with_tray=False)
+    root.update()
+
+    orig = doc.run_checks
+    doc.run_checks = lambda cfg: [doc.Check(doc.OK, "假检查", "过了")]
+    try:
+        t0 = time.perf_counter()
+        app.do_doctor()
+        spent = time.perf_counter() - t0
+        check("点体检立刻返回(不卡界面线程)", spent < 0.5, f"{spent:.2f}s")
+        check("体检标记成在跑", app._doctor_busy is True)
+
+        deadline = time.time() + 10
+        while time.time() < deadline and app._doctor_busy:
+            root.update()
+            time.sleep(0.05)
+        check("后台跑完了", app._doctor_busy is False)
+        rows = [r for r in app.logbuf.rows if "假检查" in (r[0] if isinstance(r, tuple) else r)]
+        check("结果出现在日志里", len(rows) > 0, str(app.logbuf.rows[-3:]))
+    finally:
+        doc.run_checks = orig
+        try:
+            app.quit()
+        except Exception:
+            pass
+
+
 def test_gui_smoke():
     """GUI 能不能建起来、变量和配置能不能对上(没有显示环境就跳过)"""
     try:
@@ -1898,6 +2097,12 @@ def main():
         test_sherpa_endpoint_rules,
         test_make_asr_passes_rule1,
         test_config_roundtrip,
+        test_output_sink_reuses_one_stream,
+        test_synth_with_sink_keeps_stream_open,
+        test_job_queue_take_wakes_immediately,
+        test_audio_queue_is_bounded,
+        test_event_reader_reads_in_bounded_chunks,
+        test_doctor_runs_in_background,
         test_args_to_cli,
         test_args_to_cli_backend_override,
         test_config_bom_and_bad_values,
