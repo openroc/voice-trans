@@ -572,6 +572,7 @@ cmake --build llama.cpp/build --config Release -j --target llama-server llama-cl
 > （实测某句中文让 MiniCPM5 吐满 256 token 的 `Just be just be just be...`，播出去就是连着念几十秒）。
 > 两道防线：请求带 `repeat_penalty=1.15`（掐掉跑飞），译文回来再检查一遍，
 > 发现"同一段反复出现且顶到句尾"就截断（`very very good` 这种正常重复不会被误伤）。
+> 截断时保留原文的大小写和标点（`Just be just be...` → `Just be`）。
 >
 > 日志里 `-> EN: ...` 是**播之前**就打出来的 —— 一边听一边就能看见它要念什么，
 > 出现复读/跑题时一眼能看出来（以前要等整句念完才看得到）。
@@ -669,6 +670,8 @@ FireRed ASR 后端（同一段 5.1s 音频，server 模式）：
 
 链路每一环都会累加到"用户说完话 → 听见英文"的体验里。程序把**每句**的分段延时打出来，
 并可用 `--latency-csv <path>` 存成 CSV 做事后统计：
+
+> CSV 是标准格式：句子里带逗号/引号会被正确转义，用 Excel 直接打开不会串列。
 
 ```text
 [ASR ] 这是第一种，第二种叫呃与ALWAYS， ALWAYS什么意思啊？
