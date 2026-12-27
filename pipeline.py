@@ -1736,6 +1736,11 @@ def _start_stop_file_watcher(stop_flag):
 
 
 def run_live(args):
+    # 这几个时间集中定义, 免得散在代码里看不出是干嘛的
+    VOICE_IDLE_WAIT = 1.0    # 补播前要等用户停口这么久
+    POLL_WAIT = 0.05         # 等任务/让一让的间隔
+    AUDIO_WAIT = 0.2         # 从音频队列取一块的等待
+    PLAY_COOLDOWN = 0.25     # 播报刚结束的冷却(免得喇叭尾音被当成新句子)
     asr = None
     rec = None
     sink = None
@@ -1799,10 +1804,10 @@ def run_live(args):
                 # 队首若是"被打断要补播"的句子, 等用户停口(1s 没人声)再播:
                 # 用户还在说话就播, 等下又被打断, 还是等于没播。
                 # 等待期间不取后面的新句, 否则补播句又会排到新句后面(顺序乱)。
-                if jobs.front_needs_silence() and time.perf_counter() - last_voice_t[0] < 1.0:
-                    time.sleep(0.05)
+                if jobs.front_needs_silence() and time.perf_counter() - last_voice_t[0] < VOICE_IDLE_WAIT:
+                    time.sleep(POLL_WAIT)
                     continue
-                item = jobs.take(timeout=0.05)
+                item = jobs.take(timeout=POLL_WAIT)
                 if item is None:
                     continue        # 只是超时, 回去看看停机标志
                 if stop_flag.is_set():
@@ -1947,7 +1952,7 @@ def run_live(args):
                     if stop_flag.is_set():
                         break
                     try:
-                        chunk = audio_q.get(timeout=0.2)
+                        chunk = audio_q.get(timeout=AUDIO_WAIT)
                     except queue.Empty:
                         continue
                     now = time.perf_counter()
@@ -1957,7 +1962,7 @@ def run_live(args):
                         # 播报刚结束: 留一点冷却, 避免喇叭尾音被当成新句子
                         # (--barge-in 时钟是为了听清抢话, 不做冷却)
                         if not args.barge_in:
-                            gate_until = now + 0.25
+                            gate_until = now + PLAY_COOLDOWN
                         barge_reported = False
                     was_playing = playing_now
 
