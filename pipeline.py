@@ -16,6 +16,7 @@
 
 import argparse
 import collections
+import csv
 import io
 import json
 import os
@@ -1613,9 +1614,11 @@ class LatencyRecorder:
         self.fh = None
         self.n = 0
         self._lock = threading.Lock()
+        self._writer = None
         if path:
             self.fh = open(path, "w", newline="", encoding="utf-8")
-            self.fh.write(",".join(self.COLUMNS) + "\n")
+            self._writer = csv.writer(self.fh, lineterminator="\n")
+            self._writer.writerow(self.COLUMNS)
 
     def add(self, **kw):
         if self.fh is None:
@@ -1630,8 +1633,10 @@ class LatencyRecorder:
                 elif isinstance(v, float):
                     # 语音时长是秒, 保留 2 位小数; 其余是毫秒, 取整
                     v = f"{v:.2f}" if col == "speech_s" else f"{v:.0f}"
-                row.append(str(v).replace(",", " "))
-            self.fh.write(",".join(row) + "\n")
+                row.append(str(v))
+            # 交给 csv 模块写: 句子里带逗号/引号/换行都不会把列冲掉。
+            # (之前是把逗号换成空格、也不管引号 —— 一句带引号的英文就能毁掉整行)
+            self._writer.writerow(row)
             self.fh.flush()
 
     def close(self):
