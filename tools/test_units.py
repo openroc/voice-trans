@@ -405,15 +405,15 @@ def test_config_roundtrip():
 
 
 def test_args_to_cli():
-    """拼出来的命令行要跟着后端走(opus 不该带 llama 参数, firered 才带 firered 参数)"""
+    """后端参数一律传下去: 命令行改后端时, 配置里同组的值不能被丢掉"""
     sys.path.insert(0, os.path.join(ROOT, "vt"))
     from vt import config as vc
     cfg, _ = vc.load_config(os.path.join(tempfile.gettempdir(), "no_such_config.toml"))
     cfg["mt"]["backend"] = "opus"
     cfg["asr"]["backend"] = "sherpa"
     argv = vc.args_to_cli(vc.build_args(cfg))
-    check("MT=opus 时不传 llama 参数",
-          "--llama-url" not in argv and "--mt-backend" in argv, str(argv))
+    check("MT=opus 时也传 llama 参数(改后端时配置值不能丢)",
+          "--llama-url" in argv and "--mt-backend" in argv, str(argv))
     cfg["mt"]["backend"] = "llama"
     cfg["asr"]["backend"] = "firered"
     argv = vc.args_to_cli(vc.build_args(cfg))
@@ -422,6 +422,134 @@ def test_args_to_cli():
           "--asr-backend" in argv and "firered" in argv and "--firered-mode" in argv,
           str(argv))
     check("ASR=firered 时也传 endpoint 参数", "--endpoint-silence" in argv, str(argv))
+
+
+def test_args_to_cli_backend_override():
+    """命令行改后端时, 配置里同组的值不能被悄悄丢掉。
+
+    以前 args_to_cli 按当前后端门控参数组: 配置写 mt.backend=opus +
+    llama_url=..., 命令行再加 --mt-backend llama, 那组参数就被丢了,
+    静默回落成 pipeline.py 的默认值。
+    """
+    sys.path.insert(0, os.path.join(ROOT, "vt"))
+    from vt import config as vc
+    cfg, _ = vc.load_config(os.path.join(tempfile.gettempdir(), "no_such_config.toml"))
+    cfg["mt"]["backend"] = "opus"
+    cfg["mt"]["llama_url"] = "http://127.0.0.1:9999"
+    cfg["mt"]["llama_timeout"] = 12.5
+    argv = vc.args_to_cli(vc.build_args(cfg))
+    # 模拟命令行追加 --mt-backend llama(argparse: 后给的值覆盖先给的)
+    argv = argv + ["--mt-backend", "llama"]
+    ns = pipeline.build_parser().parse_args(argv[1:])
+    check("改后端后 llama_url 仍是配置里的值",
+          ns.llama_url == "http://127.0.0.1:9999", ns.llama_url)
+    check("改后端后 llama_timeout 仍是配置里的值",
+          abs(ns.llama_timeout - 12.5) < 1e-6, str(ns.llama_timeout))
+    check("改后端确实生效", ns.mt_backend == "llama", ns.mt_backend)
+
+
+def test_config_bom_and_bad_values():
+    """配置带 BOM / 值写错时, 要能读进来并给出提示, 而不是整份丢掉或崩掉"""
+    sys.path.insert(0, os.path.join(ROOT, "vt"))
+    from vt import config as vc
+    d = tempfile.mkdtemp()
+
+    # 1) 带 BOM 的 TOML(Windows 记事本另存为会带): 整份必须读进来
+    p = os.path.join(d, "bom.toml")
+    with open(p, "wb") as f:
+        f.write(b'\xef\xbb\xbf[mt]\nbackend = "llama"\nllama_timeout = 7.5\n')
+    cfg, note = vc.load_config(p)
+    check("带 BOM 的配置能读进来",
+          cfg["mt"]["backend"] == "llama" and abs(cfg["mt"]["llama_timeout"] - 7.5) < 1e-6,
+          str(note))
+    check("带 BOM 的配置不该报读不了", not (note and "读不了" in note), str(note))
+
+    # 2) 值类型写错: 按默认值处理并给提示, 不能让 build_args 崩
+    p2 = os.path.join(d, "bad.toml")
+    with open(p2, "w", encoding="utf-8") as f:
+        f.write('[mt]\nbackend = "llama"\nmax_tokens = "many"\n'
+                '[asr]\nbackend = "sherpa"\nendpoint_silence = "abc"\n')
+    cfg2, note2 = vc.load_config(p2)
+    check("类型错的配置被换成默认值", cfg2["mt"]["max_tokens"] == 256,
+          repr(cfg2["mt"]["max_tokens"]))
+    check("类型错的配置有提示", bool(note2) and "max_tokens" in note2, str(note2))
+    try:
+        vc.build_args(cfg2)
+        check("类型错的配置还能正常 build_args", True)
+    except Exception as e:
+        check("类型错的配置还能正常 build_args", False, f"{type(e).__name__}: {e}")
+
+    # 3) 枚举值写错: 退回默认值
+    p3 = os.path.join(d, "enum.toml")
+    with open(p3, "w", encoding="utf-8") as f:
+        f.write('[asr]\nbackend = "whisper"\n')
+    cfg3, note3 = vc.load_config(p3)
+    check("枚举值写错退回默认值", cfg3["asr"]["backend"] == "sherpa",
+          repr(cfg3["asr"]["backend"]))
+    check("枚举值写错有提示", bool(note3) and "asr.backend" in note3, str(note3))
+
+    # 4) 正常的配置不该有任何提示
+    p4 = os.path.join(d, "ok.toml")
+    with open(p4, "w", encoding="utf-8") as f:
+        f.write('[mt]\nbackend = "llama"\nmax_tokens = 128\n'
+                '[asr]\nendpoint_silence = 1.2\n')
+    cfg4, note4 = vc.load_config(p4)
+    check("正常配置没有提示", note4 is None, str(note4))
+    check("正常配置的值原样保留", cfg4["mt"]["max_tokens"] == 128, str(cfg4["mt"]))
+
+
+def test_session_eof_not_leaked_to_next_run():
+    """上一轮进程的"输出到头"哨兵不能被下一轮当成"这轮结束了"
+
+    以前哨兵不带身份, 跨轮次串味: 界面会误报退出, 还会把新一轮的事件文件
+    当成上一轮的收掉 -> 新一轮的中英对照整轮空白。
+    """
+    sys.path.insert(0, os.path.join(ROOT, "vt"))
+    from vt import session as sessmod
+
+    s = sessmod.Session()
+
+    class FakeProc:
+        def __init__(self):
+            self.returncode = 0
+
+        def poll(self):
+            return self.returncode
+
+    old = FakeProc()
+    s.proc = old
+    s.lines.put(sessmod._Eof(old))          # 上一轮的哨兵
+    s.proc = FakeProc()                       # 新一轮的进程
+    out = s.read_lines()
+    code, exited = s.take_exit()
+    check("上一轮的哨兵不算这一轮退出", exited is False, str((code, exited)))
+    check("上一轮的哨兵不会带出日志行", out == [], str(out))
+
+    # 这一轮自己的哨兵要能正常报出来
+    new = s.proc
+    s.lines.put(sessmod._Eof(new))
+    s.read_lines()
+    code, exited = s.take_exit()
+    check("这一轮的哨兵正常报退出", exited is True, str((code, exited)))
+
+
+def test_open_log_file_restores_stdout():
+    """关了日志文件之后 sys.stdout 要还原回去, 不然之后的 print 全炸"""
+    d = tempfile.mkdtemp()
+    path = os.path.join(d, "vt.log")
+    orig = sys.stdout
+    tee = pipeline.open_log_file(path)
+    check("开日志后 stdout 被包成 tee", sys.stdout is not orig)
+    print("hello tee")
+    tee.close()
+    check("关日志后 stdout 还原了", sys.stdout is orig, repr(sys.stdout))
+    try:
+        print("还能正常打印")
+        check("关日志后还能正常打印", True)
+    except Exception as e:
+        check("关日志后还能正常打印", False, f"{type(e).__name__}: {e}")
+    with open(path, "r", encoding="utf-8") as f:
+        check("日志内容落盘了", "hello tee" in f.read())
 
 
 def test_log_file_config():
@@ -1732,6 +1860,10 @@ def main():
         test_make_asr_passes_rule1,
         test_config_roundtrip,
         test_args_to_cli,
+        test_args_to_cli_backend_override,
+        test_config_bom_and_bad_values,
+        test_session_eof_not_leaked_to_next_run,
+        test_open_log_file_restores_stdout,
         test_log_file_config,
         test_alert_config,
         test_doctor_alert,
