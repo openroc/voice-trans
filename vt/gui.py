@@ -72,6 +72,7 @@ class App:
         self._quitting = False
         self._quit_started = False   # 退出流程已经在跑(别再来一遍)
         self._stopping = False       # 停止流程已经在跑
+        self._quit_after_stop = False  # 停止期间点了「退出」-> 停完再退
         self.tray = None
         # 下面三样是"模型层"(vt/logbuf.py, vt/pairs.py, vt/session.py),
         # 这里只负责把它们的样子画到窗口上
@@ -688,6 +689,10 @@ class App:
         finally:
             self._stopping = False
         self._set_status("空闲", "gray")
+        if self._quit_after_stop:
+            # 停止过程中点过「退出」: 现在子进程已经停了, 接着退
+            self._quit_after_stop = False
+            self.quit()
 
     def on_close(self):
         """关窗口: 有托盘就收进托盘(继续跑), 没有就真退出。"""
@@ -772,6 +777,12 @@ class App:
         running = self.session.running
         if self._quit_started:
             return                      # 退出流程已经在跑, 别再来一遍
+        if self._stopping:
+            # 正在停子进程: 这时候销毁窗口会把还在跑的子进程扔在后台,
+            # 事件文件也会被提前删掉。改成"停完再退"(stop() 结束后会接着调 quit)。
+            self._quit_after_stop = True
+            self._log("正在停止, 停完就退出", "warn")
+            return
         self._quit_started = True
         try:
             if running:
