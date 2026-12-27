@@ -20,5 +20,9 @@ REM console-subsystem redirector (uv), so "start" gives it a console and a
 REM black window stays on screen for as long as the GUI runs.
 REM vt.launcher spawns the GUI with CREATE_NO_WINDOW instead.
 ".venv\Scripts\python.exe" -m vt.launcher
-exit /b
+goto end
 :end
+REM Keep the exit code: without this, "vt-gui.cmd doctor" always reports
+REM success even when the preflight failed (cmd returns 0 for a batch that
+REM just falls off the end).
+exit /b %ERRORLEVEL%
