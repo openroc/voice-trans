@@ -1594,6 +1594,8 @@ def test_config_defaults_match_poc():
         ("asr.firered.exe", norm(d["asr"]["firered"]["exe"]), ns.firered_exe),
         ("asr.firered.mode", d["asr"]["firered"]["mode"], ns.firered_mode),
         ("asr.firered.url", norm(d["asr"]["firered"]["url"]), ns.firered_url),
+        ("asr.firered.timeout", d["asr"]["firered"]["timeout"], ns.firered_timeout),
+        ("asr.firered.retries", d["asr"]["firered"]["retries"], ns.firered_retries),
         ("mt.backend", d["mt"]["backend"], ns.mt_backend),
         ("mt.llama_url", d["mt"]["llama_url"], ns.llama_url),
         ("mt.llama_timeout", d["mt"]["llama_timeout"], ns.llama_timeout),
@@ -1604,6 +1606,8 @@ def test_config_defaults_match_poc():
         ("audio.out_device", d["audio"]["out_device"], ns.out_device),
         ("audio.barge_in", d["audio"]["barge_in"], ns.barge_in),
         ("audio.barge_rms", d["audio"]["barge_rms"], ns.barge_rms),
+        ("run.log_file", norm(d["run"]["log_file"]), ns.log_file),
+        ("run.latency_csv", norm(d["run"]["latency_csv"]), ns.latency_csv),
     ]
     bad = [(name, a, b) for name, a, b in same if a != b]
     check("配置默认值和 pipeline.py 的默认值一致", not bad, str(bad))
