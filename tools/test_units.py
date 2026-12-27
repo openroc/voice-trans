@@ -2237,6 +2237,64 @@ def test_theme_semantic_and_name():
     check("不认识的名字退回亮色", t3.name == "light", t3.name)
 
 
+class _FakeWin:
+    """假装是个 Tk 窗口, 用来测标题栏那套在没有真窗口时也不炸。"""
+
+    def __init__(self, frame="0x1234", state="normal"):
+        self._frame = frame
+        self._state = state
+        self.geoms = []
+
+    def wm_frame(self):
+        if isinstance(self._frame, Exception):
+            raise self._frame
+        return self._frame
+
+    def state(self):
+        return self._state
+
+    def winfo_width(self):
+        return 800
+
+    def winfo_height(self):
+        return 600
+
+    def geometry(self, spec=None):
+        if spec:
+            self.geoms.append(spec)
+
+    def update_idletasks(self):
+        pass
+
+
+def test_titlebar_helpers():
+    """标题栏/边框跟着主题变暗的那套: 拿不到窗口句柄就安静跳过"""
+    from vt import theme as thememod
+
+    check("没有窗口时拿不到句柄", thememod._hwnd_of(None) is None)
+    check("句柄是十六进制转出来的", thememod._hwnd_of(_FakeWin()) == 0x1234)
+    check("句柄格式不对就当没有",
+          thememod._hwnd_of(_FakeWin(frame="乱写")) is None)
+    check("取句柄时炸了就当没有",
+          thememod._hwnd_of(_FakeWin(frame=RuntimeError("boom"))) is None)
+
+    check("没有窗口时不动标题栏", thememod.set_titlebar_dark(None) is False)
+    check("拿不到句柄就不动标题栏",
+          thememod.set_titlebar_dark(_FakeWin(frame="乱写")) is False)
+
+    # 逼系统重画那一步: 窗口大小改一下再改回来
+    w = _FakeWin()
+    thememod._refresh_caption(w)
+    check("逼重画是改一下大小再改回来", len(w.geoms) == 2, str(w.geoms))
+    check("只改宽度一点点", w.geoms[0] == "801x600", str(w.geoms))
+    check("最后改回原来的大小", w.geoms[-1] == "800x600", str(w.geoms))
+
+    # 最大化的时候改不了大小, 这时候干脆别动它
+    z = _FakeWin(state="zoomed")
+    thememod._refresh_caption(z)
+    check("最大化时不去抖窗口", z.geoms == [], str(z.geoms))
+
+
 def test_gui_theme_switch():
     """界面上的主题下拉: 切一下立刻生效, 并记进配置"""
     try:
@@ -2558,6 +2616,7 @@ def main():
         test_theme_palettes,
         test_theme_resolve,
         test_theme_semantic_and_name,
+        test_titlebar_helpers,
         test_gui_theme_switch,
         test_gui_smoke,
         test_gui_alert_controls,
