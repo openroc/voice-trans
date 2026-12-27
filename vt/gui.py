@@ -1014,32 +1014,40 @@ class App:
         """把子进程输出刷到日志框(定时调用)。"""
         if self._quitting:
             return
-        for item in self.session.read_lines():
-            tag = None
-            low = item.lower()
-            if "error" in low or "traceback" in low or "err " in low:
-                tag = "err"
-            elif "warn" in low or "warning" in low:
-                tag = "warn"
-            self._log(item, tag)
-        # 光有子进程输出才刷是不够的: 启动时那几行(配置路径/Python/托盘就绪)
-        # 会一直挂着刷不出来, 日志框看着是空的
-        self._flush_log()
         try:
-            for obj in self.session.read_events():
-                self._on_event(obj)
-        except Exception as e:
-            # 别把异常吞了(不然事件读不出来也没人知道); 只报第一次, 免得刷屏
-            if not self._evt_err_shown:
-                self._evt_err_shown = True
-                self._log(f"读事件文件出错: {e}", "err")
-        # 子进程退了(它的 stdout 收到 EOF), 事件文件这时候才没人写了, 可以收掉
-        code, exited = self.session.take_exit()
-        if exited:
-            self._set_status("空闲", "gray")
-            self._log(f"—— 进程退出 (code={code}) ——", "dim")
-            self.session.cleanup()
-        self.root.after(120, self._pump)
+            for item in self.session.read_lines():
+                tag = None
+                low = item.lower()
+                if "error" in low or "traceback" in low or "err " in low:
+                    tag = "err"
+                elif "warn" in low or "warning" in low:
+                    tag = "warn"
+                self._log(item, tag)
+            # 光有子进程输出才刷是不够的: 启动时那几行(配置路径/Python/托盘就绪)
+            # 会一直挂着刷不出来, 日志框看着是空的
+            self._flush_log()
+            try:
+                for obj in self.session.read_events():
+                    self._on_event(obj)
+            except Exception as e:
+                # 别把异常吞了(不然事件读不出来也没人知道); 只报第一次, 免得刷屏
+                if not self._evt_err_shown:
+                    self._evt_err_shown = True
+                    self._log(f"读事件文件出错: {e}", "err")
+            # 子进程退了(它的 stdout 收到 EOF), 事件文件这时候才没人写了, 可以收掉
+            code, exited = self.session.take_exit()
+            if exited:
+                self._set_status("空闲", "gray")
+                self._log(f"—— 进程退出 (code={code}) ——", "dim")
+                self.session.cleanup()
+        finally:
+            # 重排一定要放在 finally 里: 上面任何一步抛异常, 都不能让日志和
+            # 事件通道悄悄停摆(界面看着一切正常, 其实什么都不更新了)
+            try:
+                if not self._quitting:
+                    self.root.after(120, self._pump)
+            except tk.TclError:
+                pass
 
 
 def main():
