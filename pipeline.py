@@ -1579,8 +1579,12 @@ def resample_audio(x, orig_sr, target_sr, state=None):
 
 def read_wav(path):
     with wave.open(path, "rb") as w:
-        assert w.getnchannels() == 1, "只支持单声道 wav"
-        assert w.getsampwidth() == 2, "只支持 16-bit wav"
+        # 不用 assert: python -O 会把 assert 优化掉, 那样立体声/8bit 的 wav
+        # 就会静默按错的格式读进去, 出来一堆噪声还看不出是哪的问题
+        if w.getnchannels() != 1:
+            raise ValueError(f"只支持单声道 wav: {path}")
+        if w.getsampwidth() != 2:
+            raise ValueError(f"只支持 16-bit wav: {path}")
         sr = w.getframerate()
         data = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16)
     x = data.astype(np.float32) / 32768.0
