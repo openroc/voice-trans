@@ -22,6 +22,20 @@ from . import events as eventsmod
 READY_PREFIX = "[mic]"      # pipeline.py 打印它 = 模型/ASR 都起来了
 
 
+class _Eof:
+    """子进程输出到头的哨兵。
+
+    带上"是哪个进程的": 输出队列是跨多次运行复用的, 上一轮的哨兵要是被
+    下一轮当成"这轮结束了", 界面会误报进程退出, 还会把这一轮的事件文件
+    当成上一轮的收掉 —— 结果新一轮的中英对照整轮空白。
+    """
+
+    __slots__ = ("proc",)
+
+    def __init__(self, proc):
+        self.proc = proc
+
+
 def wait_for(proc, seconds, pump=None):
     """等子进程退出; 期间调 pump(界面层用它刷窗口, 不然界面会僵住几十秒)。"""
     end = time.time() + seconds
@@ -79,6 +93,7 @@ class Session:
         self.ready = False
         self.exit_code = None
         self._exit_pending = False
+        self._drain_lines()
         self.log("启动: " + " ".join(argv))
         self.proc = subprocess.Popen(
             argv, cwd=self.root, env=env,
@@ -97,7 +112,15 @@ class Session:
         except Exception:
             pass
         finally:
-            self.lines.put(None)      # 哨兵: 子进程的输出到头了
+            self.lines.put(_Eof(proc))      # 哨兵: 这个子进程的输出到头了
+
+    def _drain_lines(self):
+        """把上一轮攒下的输出清掉(尤其是上一轮的"输出到头"哨兵)。"""
+        while True:
+            try:
+                self.lines.get_nowait()
+            except queue.Empty:
+                break
 
     # ------------------------------------------------------------------ 读
     @property
@@ -113,8 +136,10 @@ class Session:
                 item = self.lines.get_nowait()
             except queue.Empty:
                 break
-            if item is None:
-                self.exit_code = self.proc.poll() if self.proc else None
+            if isinstance(item, _Eof):
+                if item.proc is not self.proc:
+                    continue         # 上一轮的哨兵: 不是这一轮的, 丢掉
+                self.exit_code = item.proc.poll()
                 self._exit_pending = True
                 break
             if item.startswith(READY_PREFIX):
