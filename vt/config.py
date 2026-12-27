@@ -75,6 +75,8 @@ DEFAULTS = {
         # 分隔线位置(像素)。-1 = 没记过, 用默认比例。
         # 注意不能用 0 当"没记过": 0 是"分隔线拉到最左边"这个真实位置, 得能记住。
         "sash": -1,
+        # 配色: light / dark / system(跟随 Windows 的深色模式)
+        "theme": "light",
     },
 }
 
@@ -106,6 +108,7 @@ _ENUMS = {
     ("asr", "firered", "mode"): ("server", "stream"),
     ("mt", "backend"): ("opus", "llama"),
     ("mt", "mode"): ("completion", "chat"),
+    ("ui", "theme"): ("light", "dark", "system"),
 }
 
 _BAD = object()
