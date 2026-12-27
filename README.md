@@ -59,7 +59,8 @@
 ```
 
 脚本只下「跑得起来」的那些文件，不下仓库里用不上的（`tf_model.h5`、`rust_model.ot`
-这些另外的权重格式）。已经下过的会跳过，重下加 `-Force`。下完跑 `python -m vt doctor` 验一遍。
+这些另外的权重格式）。已经下过的会跳过，重下加 `-Force`（`-Force` 会连着重新解压，
+llama-server 那个包也会换成新的）。下完跑 `python -m vt doctor` 验一遍。
 
 > 网络：`huggingface.co` 直连一般超时，脚本统一走 **`hf-mirror.com`** 镜像；
 > GitHub 直连正常。
