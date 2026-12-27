@@ -2184,6 +2184,116 @@ def test_gui_event_file():
           "测试中文" in open(path, "r", encoding="utf-8").read(), "")
 
 
+def test_theme_palettes():
+    """两套配色要一样全, 不然切主题时有的地方忘了改色"""
+    from vt import theme as thememod
+    keys = set(thememod.LIGHT)
+    check("亮色配色有内容", len(keys) > 10, len(keys))
+    check("暗色配色和亮色键一样", set(thememod.DARK) == keys,
+          str(set(thememod.DARK) ^ keys))
+    for name, pal in thememod.PALETTES.items():
+        bad = [k for k, v in pal.items() if not isinstance(v, str) or not v.strip()]
+        check(f"{name} 配色没有空值", not bad, str(bad))
+    # 亮色得跟原来硬编码的那几个颜色一致(不然换主题等于把界面改了)
+    check("亮色的正文色还是原来那个", thememod.LIGHT["fg"] == "#1f2328",
+          thememod.LIGHT["fg"])
+    check("亮色的英文色还是原来那个", thememod.LIGHT["accent"] == "#0969da",
+          thememod.LIGHT["accent"])
+    check("亮色的提示色还是原来那个", thememod.LIGHT["muted"] == "#57606a",
+          thememod.LIGHT["muted"])
+
+
+def test_theme_resolve():
+    """resolve: 认得的名字原样返回, "system" 跟着系统, 不认识的退回亮色"""
+    from vt import theme as thememod
+    check("light 原样返回", thememod.resolve("light") == "light")
+    check("dark 原样返回", thememod.resolve("dark") == "dark")
+    check("不认识的退回亮色", thememod.resolve("purple") == "light",
+          thememod.resolve("purple"))
+    check("空的退回亮色", thememod.resolve("") == "light")
+    check("system 解析成 light/dark 之一",
+          thememod.resolve("system") in ("light", "dark"),
+          thememod.resolve("system"))
+    # system 应该就是跟着系统那个开关来的
+    want = "dark" if thememod.system_is_dark() else "light"
+    check("system 跟着系统开关", thememod.resolve("system") == want, want)
+    # 大小写/空格也认
+    check("大小写空格不挑", thememod.resolve(" DARK ") == "dark",
+          thememod.resolve(" DARK "))
+
+
+def test_theme_semantic_and_name():
+    """语义名翻成颜色; 名字不认识就当亮色"""
+    from vt import theme as thememod
+    t = thememod.Theme("dark")
+    check("dark 是暗色", t.dark)
+    check("语义名 ok -> 颜色", t.semantic("ok") == thememod.DARK["ok"], t.semantic("ok"))
+    check("语义名 warn -> 颜色", t.semantic("warn") == thememod.DARK["warn"])
+    check("不是语义名就当颜色本身", t.semantic("#ff0000") == "#ff0000")
+    check("取不到的颜色给个默认值", t["nope"] == thememod.DARK["fg"], t["nope"])
+    t2 = thememod.Theme("light")
+    check("light 不是暗色", not t2.dark)
+    t3 = thememod.Theme("purple")
+    check("不认识的名字退回亮色", t3.name == "light", t3.name)
+
+
+def test_gui_theme_switch():
+    """界面上的主题下拉: 切一下立刻生效, 并记进配置"""
+    try:
+        import tkinter as tk
+    except ImportError:
+        print("skip  主题切换: 没装 tkinter")
+        return
+    try:
+        root = tk.Tk()
+    except Exception as e:
+        print(f"skip  主题切换: 建不了窗口({e})")
+        return
+    cfg_path = os.path.join(tempfile.mkdtemp(), "config.toml")
+    try:
+        sys.path.insert(0, os.path.join(ROOT, "vt"))
+        from vt import gui
+        from vt import theme as thememod
+        app = gui.App(root, config_path=cfg_path, with_tray=False)
+        root.update()
+        check("下拉框有三种选择", len(app.theme_cb["values"]) == 3,
+              str(app.theme_cb["values"]))
+
+        # 切到深色: 背景要真的变深
+        app.theme_var.set("深色")
+        app._on_theme_selected()
+        root.update()
+        check("切到深色后主题变了", app.theme_pref == "dark", app.theme_pref)
+        dark_bg = app.pairs.cget("bg")
+        check("深色下中英对照底色变深了", dark_bg != "#ffffff", str(dark_bg))
+        # tag_config 返回的是 (选项名, 默认值, 屏幕值, 字体值, 颜色值) 这样的元组
+        en_color = app.pairs.tag_config("en")["foreground"][-1]
+        check("深色下英文是蓝的", en_color == thememod.DARK["accent"], str(en_color))
+        check("深色记进配置了", app.cfg["ui"]["theme"] == "dark",
+              str(app.cfg["ui"].get("theme")))
+
+        # 切回亮色: 深色的样式不能留在这儿
+        app.theme_var.set("浅色")
+        app._on_theme_selected()
+        root.update()
+        check("切回亮色后主题变了", app.theme_pref == "light", app.theme_pref)
+        check("亮色下底色回来了", app.pairs.cget("bg") == "#ffffff",
+              str(app.pairs.cget("bg")))
+        check("亮色记进配置了", app.cfg["ui"]["theme"] == "light",
+              str(app.cfg["ui"].get("theme")))
+
+        # 配置文件里确实写进去了
+        with open(cfg_path, encoding="utf-8") as f:
+            text = f.read()
+        check("配置文件里有 theme", 'theme = "light"' in text, text[-200:])
+        root.destroy()
+    finally:
+        try:
+            root.destroy()
+        except Exception:
+            pass
+
+
 def test_gui_window_state():
     """退出时记下窗体大小和左右分隔线位置, 下次启动恢复"""
     try:
@@ -2445,7 +2555,11 @@ def main():
         test_resolve_path_expands_user,
         test_clipboard_still_copies,
         test_warmup_failure_is_logged,
-    test_gui_smoke,
+        test_theme_palettes,
+        test_theme_resolve,
+        test_theme_semantic_and_name,
+        test_gui_theme_switch,
+        test_gui_smoke,
         test_gui_alert_controls,
         test_gui_autosave,
         test_gui_pairs_table,
