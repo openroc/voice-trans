@@ -132,8 +132,17 @@ def check_devices(cfg):
         if idx is None:
             out.append(f"{label}=默认")
             continue
-        if 0 <= int(idx) < len(devs):
-            out.append(f"{label}={idx}({devs[int(idx)]['name']})")
+        # 设备号可能是手改 config.toml 写坏的("abc"), 别让 int() 抛出去
+        # 把整个体检带崩(后面的检查就都跑不到了)
+        try:
+            idx = int(idx)
+        except (TypeError, ValueError):
+            return Check(ERROR, "音频设备",
+                         f"{label}设备编号不是数字: {idx!r}",
+                         "在界面的设备下拉框里重选, 或改 config.toml 里的 "
+                         "audio.mic / audio.out_device")
+        if 0 <= idx < len(devs):
+            out.append(f"{label}={idx}({devs[idx]['name']})")
         else:
             return Check(ERROR, "音频设备",
                          f"{label}设备编号 {idx} 无效(共 {len(devs)} 个)",
