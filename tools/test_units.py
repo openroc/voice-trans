@@ -1096,6 +1096,135 @@ def test_doctor_runs_in_background():
             pass
 
 
+def test_doctor_handles_bad_device_number():
+    """设备号写成非数字时, 体检要报出来, 不能整个崩掉(后面的检查就没了)"""
+    sys.path.insert(0, os.path.join(ROOT, "vt"))
+    from vt import config as cfgmod
+    from vt import doctor as doc
+    cfg = cfgmod._deep_copy(cfgmod.DEFAULTS)
+    cfg["audio"]["mic"] = "abc"
+    c = doc.check_devices(cfg)
+    check("设备号非数字 -> 报 ERROR 而不是崩", c.level == doc.ERROR, str(c.level))
+    check("说清楚是哪个编号坏了", "不是数字" in c.detail, c.detail)
+    check("给一句能照着做的提示", bool(c.hint), c.hint)
+
+
+def test_doctor_ports_tell_busy_from_healthy():
+    """端口被占: llama-server 自己通 -> OK; 被别的程序占着 -> 警告"""
+    import socket
+    import threading as th
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+    sys.path.insert(0, os.path.join(ROOT, "vt"))
+    from vt import config as cfgmod
+    from vt import doctor as doc
+
+    class H(BaseHTTPRequestHandler):
+        def do_GET(self):
+            body = b'{"status": "ok"}'
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+
+    srv = HTTPServer(("127.0.0.1", 0), H)
+    port = srv.server_address[1]
+    th.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        cfg = cfgmod._deep_copy(cfgmod.DEFAULTS)
+        cfg["mt"]["backend"] = "llama"
+        cfg["llama_server"]["port"] = port
+        cfg["mt"]["llama_url"] = f"http://127.0.0.1:{port}"
+        c = doc.check_ports(cfg)
+        check("端口被占但服务自己在跑 -> OK", c.level == doc.OK, str(c.level))
+        check("说清是服务在跑", "在跑" in c.detail, c.detail)
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+    # 端口被占, 但那个端口上不是 llama-server
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    s.listen(1)
+    busy_port = s.getsockname()[1]
+    try:
+        cfg = cfgmod._deep_copy(cfgmod.DEFAULTS)
+        cfg["mt"]["backend"] = "llama"
+        cfg["llama_server"]["port"] = busy_port
+        cfg["mt"]["llama_url"] = f"http://127.0.0.1:{busy_port}"
+        c = doc.check_ports(cfg)
+        check("端口被别的程序占着 -> 警告", c.level == doc.WARN, str(c.level))
+        check("警告里说清是端口冲突", "被占用" in c.detail, c.detail)
+    finally:
+        s.close()
+
+
+def test_args_to_cli_passes_firered_timeout():
+    """firered 的超时/重试以前是死字段(写死、改不了、也不传), 现在要真的传下去"""
+    sys.path.insert(0, os.path.join(ROOT, "vt"))
+    from vt import config as cfgmod
+    cfg = cfgmod._deep_copy(cfgmod.DEFAULTS)
+    cfg["asr"]["firered"]["timeout"] = 12.5
+    cfg["asr"]["firered"]["retries"] = 4
+    ns = cfgmod.build_args(cfg)
+    argv = cfgmod.args_to_cli(ns)
+    check("超时传下去了", "--firered-timeout" in argv
+          and argv[argv.index("--firered-timeout") + 1] == "12.5", str(argv))
+    check("重试次数传下去了", "--firered-retries" in argv
+          and argv[argv.index("--firered-retries") + 1] == "4", str(argv))
+    # 老配置(没有这两个字段)也不能炸
+    cfg2 = cfgmod._deep_copy(cfgmod.DEFAULTS)
+    cfg2["asr"]["firered"].pop("timeout", None)
+    cfg2["asr"]["firered"].pop("retries", None)
+    ns2 = cfgmod.build_args(cfg2)
+    check("老配置兜底成默认值", ns2.firered_timeout == 30.0 and ns2.firered_retries == 2,
+          f"{ns2.firered_timeout}/{ns2.firered_retries}")
+
+
+def test_run_extra_args_override_config():
+    """python -m vt run --barge-in 这种要能透传给 pipeline, 且没给的仍用配置的值"""
+    sys.path.insert(0, os.path.join(ROOT, "vt"))
+    from vt import config as cfgmod
+    cfg = cfgmod._deep_copy(cfgmod.DEFAULTS)
+    cfg["asr"]["endpoint_silence"] = 1.5
+    ns = cfgmod.build_args(cfg)
+    ns2 = pipeline.build_parser().parse_args(
+        ["--barge-in", "--endpoint-silence", "0.8"], namespace=ns)
+    check("barge-in 生效了", ns2.barge_in is True, str(ns2.barge_in))
+    check("endpoint-silence 被命令行覆盖", ns2.endpoint_silence == 0.8,
+          str(ns2.endpoint_silence))
+    check("没给的还是配置里的值", ns2.threads == cfg["asr"]["threads"],
+          str(ns2.threads))
+
+
+def test_session_finds_grandchildren():
+    """pipeline 被硬杀时, 要能顺着祖先链找出它拉起来的 crispasr"""
+    sys.path.insert(0, os.path.join(ROOT, "vt"))
+    from vt import session as sessionmod
+    parent_code = (
+        "import subprocess, sys, time;"
+        "p = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']);"
+        "print(p.pid, flush=True); time.sleep(30)"
+    )
+    par = subprocess.Popen([sys.executable, "-c", parent_code],
+                            stdout=subprocess.PIPE, text=True)
+    try:
+        child_pid = int(par.stdout.readline().strip())
+        time.sleep(0.5)
+        sess = sessionmod.Session(root=ROOT)
+        found = sess._crispasr_children(par.pid, names="python")
+        check("顺着祖先链能找到孙进程", child_pid in found, f"{child_pid} vs {found}")
+        check("别人的父进程不会被认领",
+              sess._crispasr_children(par.pid + 500000, names="python") == [])
+    finally:
+        try:
+            par.kill()
+        except OSError:
+            pass
+
+
 def test_gui_smoke():
     """GUI 能不能建起来、变量和配置能不能对上(没有显示环境就跳过)"""
     try:
@@ -2124,7 +2253,12 @@ def main():
         test_alert_sound,
         test_alert_before_english,
         test_dev_label_parse,
-        test_gui_smoke,
+        test_doctor_handles_bad_device_number,
+    test_doctor_ports_tell_busy_from_healthy,
+    test_args_to_cli_passes_firered_timeout,
+    test_run_extra_args_override_config,
+    test_session_finds_grandchildren,
+    test_gui_smoke,
         test_gui_alert_controls,
         test_gui_autosave,
         test_gui_pairs_table,
