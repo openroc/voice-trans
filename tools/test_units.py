@@ -1759,6 +1759,45 @@ def test_gui_window_state():
             pass
 
 
+def test_quit_during_stop_waits():
+    """停止过程中点「退出」: 不能立刻销毁窗口。
+
+    以前 quit() 会直接调 stop(), 而 stop() 开头有"已经在停了就返回"的早退,
+    于是退出流程直接往下走 -> 窗口在子进程还活着的时候就被销毁, 事件文件
+    也被提前删掉(新一轮的中英对照整轮空白)。
+    """
+    try:
+        import tkinter as tk
+    except ImportError:
+        print("skip 界面冒烟: 没装 tkinter")
+        return
+    try:
+        root = tk.Tk()
+    except Exception as e:
+        print(f"skip 界面冒烟: 建不了窗口({e})")
+        return
+    sys.path.insert(0, os.path.join(ROOT, "vt"))
+    from vt import gui
+    app = gui.App(root, config_path=os.path.join(tempfile.mkdtemp(), "config.toml"),
+                  with_tray=False)
+    root.update()
+
+    app._stopping = True          # 假装正在停子进程
+    app.quit()
+    check("停止过程中点退出不会立刻开始退出流程",
+          not app._quit_started, str(app._quit_started))
+    check("停止过程中点退出会记下停完再退", app._quit_after_stop is True)
+
+    app._stopping = False
+    app.quit()
+    check("停完之后真的会退出", app._quit_started and app._quitting,
+          f"{app._quit_started}/{app._quitting}")
+    try:
+        root.update()
+    except Exception:
+        pass
+
+
 def test_quit_button():
     """界面工具栏: 有「退出」「查看日志」「清空日志」; 点「退出」能干净关掉窗口
 
@@ -1895,6 +1934,7 @@ def main():
         test_no_console_window,
         test_entry_scripts,
         test_icon_asset,
+        test_quit_during_stop_waits,   # 会销毁 Tk root
         test_quit_button,      # 会销毁 Tk root, 放最后
     ]
     for t in tests:
