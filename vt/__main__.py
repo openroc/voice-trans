@@ -47,6 +47,18 @@ def cmd_run(args, cfg):
     _ensure_path()
     import pipeline
     ns = cfgmod.build_args(cfg)
+    extra = list(getattr(args, "extra", []) or [])
+    if extra:
+        # 命令行上多给的参数原样透给 pipeline.py 的解析器。
+        # argparse 的规矩: 命名空间里已经有的值不会被默认值盖掉,
+        # 只有命令行显式给了的才会覆盖 —— 所以配置里的值不会丢。
+        try:
+            ns = pipeline.build_parser().parse_args(extra, namespace=ns)
+        except SystemExit:
+            raise
+        except Exception as e:
+            print(f"参数解析失败: {e}")
+            return 2
     # 日志落盘: 和 pipeline.main() 做同一件事(这条路径不经过 pipeline.main(),
     # 不然 run.log_file 在这里就是配而不用的)
     log_fh = pipeline.open_log_file(getattr(ns, "log_file", None))
@@ -101,13 +113,16 @@ def main(argv=None):
     p_doctor = sub.add_parser("doctor", help="预检")
     p_doctor.add_argument("--start-llama", action="store_true",
                           help="预检时顺便拉起 llama-server")
-    sub.add_parser("run", help="按配置跑实时链路")
+    sub.add_parser("run", help="按配置跑实时链路"
+                                 "(后面的参数原样透给 pipeline.py, 如 --barge-in)")
     p_file = sub.add_parser("file", help="按配置跑文件模式")
     p_file.add_argument("wav")
     p_file.add_argument("--out", default="out.wav")
     sub.add_parser("devices", help="列出音频设备")
     sub.add_parser("cli-args", help="输出配置对应的 pipeline.py 参数(JSON)")
-    args = ap.parse_args(argv)
+    # parse_known_args: 子命令后面多给的参数不报错, 留给 pipeline.py 的解析器
+    args, extra = ap.parse_known_args(argv)
+    args.extra = extra
 
     os.chdir(ROOT)
     cfg, note = cfgmod.load_config(args.config)
