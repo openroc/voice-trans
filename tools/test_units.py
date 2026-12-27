@@ -1371,6 +1371,33 @@ def test_clipboard_still_copies():
             pass
 
 
+def test_warmup_failure_is_logged():
+    """预热失败要打出来: 不然用户只看到"第一句特别慢", 不知道是预热没成功"""
+    t = object.__new__(pipeline.FireRedServerAsr)
+    calls = []
+
+    def boom(*a, **kw):
+        calls.append(1)
+        raise RuntimeError("server 还没起来")
+
+    t._transcribe = boom
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        t._warmup(attempts=2)
+    out = buf.getvalue()
+    check("预热失败会打日志", "预热失败" in out, out)
+    check("最后一次失败也说了", "预热没成功" in out, out)
+    check("失败会重试", len(calls) == 2, len(calls))
+
+    # 成功的时候不要多嘴
+    t2 = object.__new__(pipeline.FireRedServerAsr)
+    t2._transcribe = lambda *a, **kw: None
+    buf2 = io.StringIO()
+    with contextlib.redirect_stdout(buf2):
+        t2._warmup(attempts=3)
+    check("预热成功不打日志", buf2.getvalue().strip() == "", buf2.getvalue())
+
+
 def test_gui_smoke():
     """GUI 能不能建起来、变量和配置能不能对上(没有显示环境就跳过)"""
     try:
@@ -2417,6 +2444,7 @@ def main():
         test_pairs_by_tag_bounded,
         test_resolve_path_expands_user,
         test_clipboard_still_copies,
+        test_warmup_failure_is_logged,
     test_gui_smoke,
         test_gui_alert_controls,
         test_gui_autosave,
