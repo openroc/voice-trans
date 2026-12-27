@@ -47,7 +47,14 @@ def cmd_run(args, cfg):
     _ensure_path()
     import pipeline
     ns = cfgmod.build_args(cfg)
-    pipeline.run_live(ns)
+    # 日志落盘: 和 pipeline.main() 做同一件事(这条路径不经过 pipeline.main(),
+    # 不然 run.log_file 在这里就是配而不用的)
+    log_fh = pipeline.open_log_file(getattr(ns, "log_file", None))
+    try:
+        pipeline.run_live(ns)
+    finally:
+        if log_fh is not None:
+            log_fh.close()
     return 0
 
 
@@ -55,7 +62,12 @@ def cmd_file(args, cfg):
     _ensure_path()
     import pipeline
     ns = cfgmod.build_args(cfg, {"file": args.wav, "out": args.out})
-    pipeline.run_file(ns)
+    log_fh = pipeline.open_log_file(getattr(ns, "log_file", None))
+    try:
+        pipeline.run_file(ns)
+    finally:
+        if log_fh is not None:
+            log_fh.close()
     return 0
 
 
