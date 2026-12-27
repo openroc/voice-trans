@@ -1,7 +1,10 @@
 """配置读写: config.toml <-> dict, 以及和 pipeline.py 参数的互转。
 
-优先级: 命令行/界面上的值 > config.toml > pipeline.py 自身的默认值。
-所以没配置时行为和现在的 pipeline.py 完全一致。
+优先级: 命令行/界面上的值 > config.toml > 本文件里的 DEFAULTS。
+DEFAULTS 是 pipeline.py 的 argparse 默认值的一份拷贝(界面要能改默认值,
+pipeline.py 又要能单独跑, 所以两边各写一份); 两边不一致的话,
+tools/test_units.py 里"配置默认值和 pipeline.py 的默认值一致"那条用例会失败 ——
+改了一边忘了另一边, 跑单测就知道。没配置时行为和 pipeline.py 完全一致。
 """
 import argparse
 import os
@@ -14,7 +17,8 @@ EXAMPLE_PATH = os.path.join(ROOT, "config.example.toml")
 
 
 # --------------------------------------------------------------------- 默认值
-# 和 pipeline.py 的 argparse 默认值保持一致(改 pipeline.py 时这里也要跟着改)
+# pipeline.py 的 argparse 默认值的拷贝。改 pipeline.py 时这里也要跟着改 ——
+# 漏了的话, tools/test_units.py 那条对默认值的用例会失败(别靠人记)。
 DEFAULTS = {
     "asr": {
         "backend": "sherpa",
