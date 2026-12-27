@@ -32,6 +32,8 @@ def _win32_copy(text):
     kernel32.GlobalLock.restype = wintypes.LPVOID
     kernel32.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
     kernel32.GlobalUnlock.restype = wintypes.BOOL
+    kernel32.GlobalFree.argtypes = [wintypes.HGLOBAL]
+    kernel32.GlobalFree.restype = wintypes.HGLOBAL
 
     # 剪贴板经常被别人短暂占着(别的程序正在复制), 抢不到就重试几次
     for i in range(6):
@@ -48,6 +50,8 @@ def _win32_copy(text):
             return False
         locked = kernel32.GlobalLock(handle)
         if not locked:
+            # 锁不上就没人会来释放这块内存 -> 得自己还回去
+            kernel32.GlobalFree(handle)
             return False
         try:
             ctypes.memmove(locked, data, len(data))
@@ -55,6 +59,8 @@ def _win32_copy(text):
             kernel32.GlobalUnlock(handle)
         # 成功之后内存归系统所有, 不能再 Free
         if not user32.SetClipboardData(CF_UNICODETEXT, handle):
+            # 没交给系统 -> 内存还是我们的, 得还回去(不然每次失败漏一块)
+            kernel32.GlobalFree(handle)
             return False
         return True
     finally:
