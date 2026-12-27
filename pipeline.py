@@ -879,11 +879,17 @@ def cut_repetition(text, min_reps=3):
 
     只在"重复一直顶到句子结尾"时才砍 —— 这样 'very very good' 这种正常重复不会被误伤;
     砍完保留到第一遍重复结束(前面有用的部分留着, 重复部分不要)。
+
+    比对时忽略大小写, 但下刀按原文字符位置来 —— 大小写和标点都保留。
+    (之前是拿"小写化 + 去掉标点"的词表拼回来的, 结果整句变成全小写、
+    逗号句号全没了, 播出去像机器人念的。)
     """
     s = (text or "").strip()
     if not s:
         return s
-    words = re.findall(r"[\w']+", s.lower())
+    # (小写词, 这个词在原文里的起始位置)
+    toks = [(m.group(0).lower(), m.start()) for m in re.finditer(r"[\w']+", s)]
+    words = [t[0] for t in toks]
     n = len(words)
     if n < min_reps * 2:
         return s
@@ -896,7 +902,11 @@ def cut_repetition(text, min_reps=3):
                 while j + w <= n and words[j:j + w] == blk:
                     j += w
                 if j == n:  # 重复一直顶到结尾 -> 是退化, 砍掉
-                    return " ".join(words[:i + w])
+                    # 砍到第 (i+w) 个词之前: 保留第一遍重复, 后面的都不要。
+                    # 按原文位置下刀, 大小写和标点都不动。
+                    idx = i + w
+                    cut = toks[idx][1] if idx < n else len(s)
+                    return s[:cut].rstrip()
             i += 1
     return s
 
