@@ -449,15 +449,22 @@ class FireRedServerAsr:
         冷启动的几秒延迟会全部落到第一句上.
         预热用独立的短超时且不重试, 否则一次失败会拖成几分钟
         (外层 3 次 x 内层 3 次 x 30s 超时).
+
+        预热失败不算致命(后面的句子照样能转写), 但每次失败都要打出来:
+        不然用户只看到"第一句特别慢", 完全不知道是预热没成功。
         """
+        last = None
         for attempt in range(attempts):
             try:
                 self._transcribe(np.zeros(int(0.2 * SAMPLE_RATE), dtype=np.float32),
                                  timeout=10.0, retries=0)
                 return
-            except Exception:
+            except Exception as e:
+                last = e
                 if attempt < attempts - 1:
+                    print(f"[ASR ] 预热失败({e}), 重试中")
                     time.sleep(0.5 * (attempt + 1))
+        print(f"[ASR ] 预热没成功({last}), 第一句可能会慢几秒")
 
     # ------------------------------------------------------------------ server
     def _kill_proc(self):
