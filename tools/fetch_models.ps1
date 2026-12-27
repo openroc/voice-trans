@@ -15,12 +15,19 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $HF = 'https://hf-mirror.com'
 
+# Windows 自带的 PowerShell 5.1 默认只认 SSL3/TLS1.0, 而 GitHub 和 hf-mirror
+# 都要求 TLS1.2+, 不显式加上就会报 "Could not create SSL/TLS secure channel"。
+# PowerShell 7 本身默认就是 TLS1.2+, 这行在 7 上也没坏处。
+[Net.ServicePointManager]::SecurityProtocol = `
+  [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+
 function Get-Remote($url, $dest) {
   if ((Test-Path $dest) -and -not $Force) { "  skip  $dest"; return }
   $dir = Split-Path -Parent $dest
   if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
   "  get   $dest"
-  Invoke-WebRequest -Uri $url -OutFile $dest
+  # -UseBasicParsing: 不走 IE 引擎解析(PS 5.1 下 IE 没初始化好会直接报错)
+  Invoke-WebRequest -Uri $url -OutFile $dest -UseBasicParsing
 }
 
 # ---------------------------------------------------------------- models/asr
@@ -91,7 +98,9 @@ Get-Remote "$HF/openbmb/MiniCPM5-2B-GGUF/resolve/main/MiniCPM5-2B-Q4_K_M.gguf" `
 $llamaDir = "$root\tools\llama-b12541-bin-win-cuda-12.4-x64"
 $llamaZip = "$root\tools\llama-b12541-bin-win-cuda-12.4-x64.zip"
 Get-Remote "https://github.com/ggml-org/llama.cpp/releases/download/b12541/llama-b12541-bin-win-cuda-12.4-x64.zip" $llamaZip
-if (-not (Test-Path "$llamaDir\llama-server.exe")) {
+# -Force 重下了 zip 就要重新解压, 不然跑的还是旧 exe(下面两个 crispasr 的 zip
+# 一直是每次都解压的, 这里以前不一致)
+if ($Force -or -not (Test-Path "$llamaDir\llama-server.exe")) {
   Expand-Archive -Path $llamaZip -DestinationPath $llamaDir -Force
 }
 
