@@ -221,7 +221,7 @@ Invoke-WebRequest -Uri https://hf-mirror.com/csukuangfj/vad/resolve/main/silero_
 |---|---|
 | `python -m vt gui` | 打开图形界面 |
 | `python -m vt doctor` | 预检：模型 / 设备 / llama / 残留进程 |
-| `python -m vt run` | 按配置跑实时链路 |
+| `python -m vt run` | 按配置跑实时链路（后面的参数原样透给 `pipeline.py`，如 `python -m vt run --barge-in --endpoint-silence 0.8`） |
 | `python -m vt file x.wav` | 按配置跑文件模式 |
 | `python -m vt devices` | 列出音频设备 |
 
