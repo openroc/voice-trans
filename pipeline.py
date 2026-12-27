@@ -1384,10 +1384,12 @@ class Tts:
                     pass
         raise last_err or RuntimeError("failed to open output stream")
 
-    def _write_chunk(self, out, arr, sr, out_sr, out_ch):
+    def _write_chunk(self, out, arr, sr, out_sr, out_ch, res_state=None):
         """把一块音频写进输出设备(必要时重采样/转多声道). 失败返回 False."""
         try:
-            out_arr = arr if out_sr == sr else resample_audio(arr, sr, out_sr)
+            # 带状态重采样: 同一句的各块要连着算, 不然每块各自算一遍,
+            # 块边界会有相位跳变(听起来是"咔哒"一下)
+            out_arr = arr if out_sr == sr else resample_audio(arr, sr, out_sr, res_state)
             if out_ch > 1:
                 out_arr = np.repeat(out_arr.reshape(-1, 1), out_ch, axis=1)
             else:
@@ -1457,6 +1459,8 @@ class Tts:
         out_ch = 1
         n_done = 0
         alert_done = False
+        # 这一句的重采样状态(每块接着上一块算); 一句说完就重来
+        res_state = {}
 
         if play and chunks:
             if sink is not None:
@@ -1491,7 +1495,7 @@ class Tts:
                             alert_done = True
                             if not self._play_alert(out, out_sr, out_ch, should_stop):
                                 return 0
-                        if not self._write_chunk(out, arr, sr, out_sr, out_ch):
+                        if not self._write_chunk(out, arr, sr, out_sr, out_ch, res_state):
                             return 0
                     return 0 if (should_stop and should_stop()) else 1
 
