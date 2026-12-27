@@ -1929,15 +1929,19 @@ def open_log_file(path):
 def check(args):
     print("[1/3] ASR ...", end="", flush=True)
     asr = make_asr(args)
-    print(" ok")
-    print("[2/3] MT  ...", end="", flush=True)
-    tr = make_translator(args)
-    print(" ok ->", tr.translate("你好，世界"))
-    print("[3/3] TTS ...", end="", flush=True)
-    tts = Tts(model_dir=args.tts_model_dir)
-    print(f" ok, {tts.sample_rate}Hz")
-    if hasattr(asr, "close"):
-        asr.close()
+    try:
+        print(" ok")
+        print("[2/3] MT  ...", end="", flush=True)
+        tr = make_translator(args)
+        print(" ok ->", tr.translate("你好，世界"))
+        print("[3/3] TTS ...", end="", flush=True)
+        tts = Tts(model_dir=args.tts_model_dir)
+        print(f" ok, {tts.sample_rate}Hz")
+    finally:
+        # 中途失败也要收掉 ASR: firered 后端会拉起一个 crispasr server 子进程
+        # (每个约 1.4GB 显存), 不收的话它会一直占着显存和端口
+        if hasattr(asr, "close"):
+            asr.close()
 
 
 def build_parser():
