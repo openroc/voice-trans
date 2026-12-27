@@ -240,6 +240,7 @@ Invoke-WebRequest -Uri https://hf-mirror.com/csukuangfj/vad/resolve/main/silero_
 | 播英文前放提示音 | 「音频 / TTS」页勾上，空档秒数自己填 |
 | 开始 / 停止 | 顶部工具栏「▶ 开始」/「■ 停止」 |
 | 看运行日志 | 顶部工具栏「查看日志」（独立窗口） |
+| 换界面配色 | 顶部工具栏右侧「主题」下拉：浅色 / 深色 / 跟随系统 |
 | 查环境（模型/设备/llama） | 顶部工具栏「Doctor」；「启动 llama-server」用它拉服务 |
 | 手动存 / 重读配置 | 顶部工具栏「保存配置」/「重新加载」（平时改一下会自动存） |
 | **彻底退出程序** | 顶部工具栏「退出」（关窗口 X 只是收进托盘，链路还在跑） |
@@ -293,6 +294,23 @@ Invoke-WebRequest -Uri https://hf-mirror.com/csukuangfj/vad/resolve/main/silero_
   - 单独跑 `pipeline.py` 也可以：`--alert-wav vt/assets/alert.wav --alert-delay 1.0`。
 - **图标**：托盘和窗口标题栏用的是仓库里的 `vt/assets/vt.ico`（自己画的圆角蓝底麦克风）。
   改样式的话编辑 `tools/make_icon.py` 再跑一次即可（纯 stdlib 手搓 PNG/ICO，不引 Pillow）。
+
+### 界面主题（浅色 / 深色）
+
+- 顶部工具栏右侧有「主题」下拉，三个选项：**浅色 / 深色 / 跟随系统**。
+  「跟随系统」= Windows 自己在深色模式就用深色，否则用浅色。
+- 选完立刻生效，同时写进 `config.toml` 的 `[ui] theme`（取值 `light` / `dark` / `system`），
+  下次启动按这个来。命令行改配置也一样生效：
+  ```toml
+  [ui]
+  theme = "dark"
+  ```
+- 浅色就是 Windows 原生外观（ttk 的 `vista` 主题），跟以前一模一样；
+  深色是自带的一套配色（GitHub Dark 那套：底 `#0d1117`、面板 `#161b22`、
+  强调蓝 `#58a6ff`、文字 `#e6edf3`），靠切到 `clam` 主题再逐个控件改色实现。
+- 已知差别：深色下控件是 `clam` 的外观，滚动条、输入框边角跟 Windows 原生
+  （`vista`）不完全一样；系统标题栏仍由 Windows 画，不跟着变。
+- 配色集中写在 `vt/theme.py`，想自己调色板改那里的 `PALETTES` 就行。
 
 ### 实现备注（别踩的坑）
 
@@ -784,4 +802,15 @@ $env:VT_MT_BACKEND='llama'   # 想测 opus 就设成 opus
 - 配置默认值两份拷贝这件事写进文档，并让单测真正盯住两边一致
 
 单测从 269 项加到 **307 项**（新增 38 项，上面每一条都有用例）。
+
+### 2026-12-27：界面主题（浅色 / 深色）
+
+- 工具栏加了「主题」下拉：浅色 / 深色 / 跟随系统，选完立刻生效并存进
+  `config.toml` 的 `[ui] theme`。
+- 新增 `vt/theme.py`：两套配色（亮色沿用 Windows 原生 `vista` 外观，一行不改；
+  暗色是 GitHub Dark 那套），切换逻辑、下拉列表配色都在这里。
+- 暗色下把几个容易漏的地方也补上了：ttk 下拉列表（是经典 Tk listbox，
+  `option_add` 管不着，得单独找出来改）、滚动条的 disabled 状态（没内容时
+  会退回 clam 默认色，留一条灰杠）、日志窗口和中英对照的标签配色。
+- 单测从 307 项加到 **337 项**（新增 30 项）。
 
