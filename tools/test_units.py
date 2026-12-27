@@ -692,14 +692,17 @@ def test_mt_chinese_echo_retried():
 
 
 def test_cut_repetition():
-    """模型复读(runaway)时要截断, 否则会连着念几十秒"""
+    """模型复读(runaway)时要截断, 否则会连着念几十秒
+
+    截断时保留原文的大小写和标点(之前是拿小写词表拼回来的, 整句变全小写)。
+    """
     out = pipeline.cut_repetition("Just be " * 60)
-    check("复读会被截断", out == "just be", repr(out))
+    check("复读会被截断", out == "Just be", repr(out))
     out = pipeline.cut_repetition("just be, ... just be, ... just be, ... just be,")
-    check("带标点的复读也会被截断", out == "just be", repr(out))
+    check("带标点的复读也会被截断", out == "just be, ...", repr(out))
     out = pipeline.cut_repetition("The first kind is called for and ALWAYS, and ALWAYS, and ALWAYS")
     check("正常前缀保留, 复读部分砍掉",
-          out == "the first kind is called for and always", repr(out))
+          out == "The first kind is called for and ALWAYS,", repr(out))
     for good in ("very very good", "No, no, no, I really do not want to go there",
                  "Well, this is written very clearly."):
         check("正常句子不动: %r" % good[:24], pipeline.cut_repetition(good) == good,
@@ -1222,6 +1225,149 @@ def test_session_finds_grandchildren():
         try:
             par.kill()
         except OSError:
+            pass
+
+
+def test_cut_repetition_keeps_case_and_punctuation():
+    """砍重复的时候不能把整句变成小写、也不能把标点吃掉"""
+    got = pipeline.cut_repetition("Hello, world. Hello, world. Hello, world.")
+    check("砍重复后大小写和标点都保留", got == "Hello, world.", repr(got))
+    got2 = pipeline.cut_repetition("Just be just be just be just be")
+    check("首字母大写保留", got2 == "Just be", repr(got2))
+    check("正常重复不动", pipeline.cut_repetition("very very good") == "very very good")
+
+
+def test_latency_csv_escapes_quotes():
+    """CSV 里带引号/逗号的句子不能把列冲掉"""
+    import csv as csvmod
+    path = os.path.join(tempfile.mkdtemp(), "lat.csv")
+    rec = pipeline.LatencyRecorder(path)
+    rec.add(zh='他说"你好"', en="Hello, world, it's fine", asr_ms=1.0)
+    rec.close()
+    with open(path, encoding="utf-8", newline="") as f:
+        rows = list(csvmod.reader(f))
+    check("CSV 还是两行", len(rows) == 2, str(rows)[:200])
+    check("列数没被冲掉", len(rows) == 2 and len(rows[1]) == len(pipeline.LatencyRecorder.COLUMNS),
+          str(rows)[:200])
+    check("引号和逗号原样保留",
+          rows[1][1] == '他说"你好"' and rows[1][2] == "Hello, world, it's fine",
+          str(rows[1][:3]))
+
+
+def test_read_wav_rejects_stereo():
+    """立体声/非 16bit 的 wav 要明确报错(用 assert 的话 python -O 会跳过)"""
+    import wave as wavemod
+    path = os.path.join(tempfile.mkdtemp(), "st.wav")
+    with wavemod.open(path, "wb") as w:
+        w.setnchannels(2)
+        w.setsampwidth(2)
+        w.setframerate(16000)
+        w.writeframes(b"\0" * 400)
+    try:
+        pipeline.read_wav(path)
+        check("立体声 wav 报错", False, "没报错")
+    except ValueError as e:
+        check("立体声 wav 报错", "单声道" in str(e), str(e))
+    except Exception as e:
+        check("立体声 wav 报错", False, repr(e))
+
+
+def test_tts_chunk_resample_is_continuous():
+    """同一句的各块要连着重采样: 分块的结果要跟整段重采样一致"""
+    sr, out_sr = 22050, 48000
+    x = np.sin(2 * np.pi * 440 * np.arange(int(sr * 0.5)) / sr).astype(np.float32)
+    whole = pipeline.resample_audio(x, sr, out_sr, {})
+    state = {}
+    blocks = [pipeline.resample_audio(x[i:i + 1024], sr, out_sr, state)
+              for i in range(0, len(x), 1024)]
+    joined = np.concatenate(blocks)
+    n = min(len(whole), len(joined))
+    err = float(np.abs(whole[:n] - joined[:n]).max())
+    check("分块重采样 == 整段重采样", err < 0.02, f"maxerr={err}")
+    # 老做法(每块不带状态)会差一截, 确认这条用例真的在盯这件事
+    stale = np.concatenate([pipeline.resample_audio(x[i:i + 1024], sr, out_sr)
+                            for i in range(0, len(x), 1024)])
+    err_old = float(np.abs(whole[:n] - stale[:n]).max())
+    check("不带状态的做法确实有偏差(用例有效)", err_old > err * 3, f"{err_old} vs {err}")
+
+
+def test_skip_resample_advances_state():
+    """半双工丢掉的块也要推进重采样状态, 不然恢复之后相位对不上"""
+    sr, out_sr = 22050, 48000
+    x = np.sin(2 * np.pi * 440 * np.arange(int(sr * 0.2)) / sr).astype(np.float32)
+    st_keep = {}
+    st_skip = {}
+    pipeline.resample_audio(x[:1024], sr, out_sr, st_keep)
+    pipeline._skip_resample(x[:1024], sr, out_sr, st_skip)
+    a = pipeline.resample_audio(x[1024:2048], sr, out_sr, st_keep)
+    b = pipeline.resample_audio(x[1024:2048], sr, out_sr, st_skip)
+    check("丢块之后状态对得上", float(np.abs(a - b).max()) < 1e-6,
+          f"maxdiff={float(np.abs(a - b).max())}")
+
+
+def test_pipeline_exit_code_on_error():
+    """退出码要能区分成败: 出错给 1(以前一律 0)"""
+    r = subprocess.run(
+        [sys.executable, os.path.join(ROOT, "pipeline.py"), "--file", "不存在的文件.wav"],
+        capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=180)
+    check("出错时退出码是 1", r.returncode == 1, f"code={r.returncode}")
+    check("出错时栈打出来了", "Traceback" in (r.stderr or ""), (r.stderr or "")[-200:])
+
+
+def test_pairs_by_tag_bounded():
+    """by_tag 只增不减会一直涨内存: 要有上限"""
+    sys.path.insert(0, os.path.join(ROOT, "vt"))
+    from vt import pairs as pairsmod
+    m = pairsmod.PairStore()
+    old_limit = pairsmod.LIMIT
+    try:
+        pairsmod.LIMIT = 10
+        for i in range(30):
+            m.apply_en(f"u{i}", f"en{i}")
+        check("by_tag 不超过上限", len(m.by_tag) <= 10, len(m.by_tag))
+        e, _ = m.apply_en("u29", "en29")
+        check("新的还在", m.text_for_tag(e.xtag) == "en29", str(list(m.by_tag)[-3:]))
+        check("最早的那些被丢掉了", m.text_for_tag("x0_u0") == "", "还在")
+    finally:
+        pairsmod.LIMIT = old_limit
+
+
+def test_resolve_path_expands_user():
+    """配置里写 ~ 开头的路径要能展开(不然会变成 ROOT\\~\\...)"""
+    sys.path.insert(0, os.path.join(ROOT, "vt"))
+    from vt import config as cfgmod
+    got = cfgmod.resolve_path("~/Models/x.gguf")
+    check("~ 展开成用户目录", got == os.path.join(os.path.expanduser("~"), "Models", "x.gguf"), got)
+    check("绝对路径不动", cfgmod.resolve_path("H:\\Models\\x.gguf") == "H:\\Models\\x.gguf")
+    rel = cfgmod.resolve_path("models/x.gguf")
+    check("相对路径按仓库根解析", rel == os.path.join(cfgmod.ROOT, "models", "x.gguf"), rel)
+
+
+def test_clipboard_still_copies():
+    """剪贴板那条 Win32 路(加了 GlobalFree 之后)还是能用"""
+    if sys.platform != "win32":
+        print("skip  剪贴板: 不是 Windows")
+        return
+    sys.path.insert(0, os.path.join(ROOT, "vt"))
+    from vt import clipboard as clipmod
+    try:
+        import tkinter as tk
+        root = tk.Tk()
+        root.withdraw()
+    except Exception as e:
+        print(f"skip  剪贴板: 建不了窗口({e})")
+        return
+    try:
+        txt = "vt 测试 " + str(time.time())
+        if not clipmod._win32_copy(txt):
+            print("skip  剪贴板: 抢不到剪贴板")
+            return
+        got = _clip_get(root)
+        check("剪贴板内容对得上", got == txt, repr(got))
+    finally:
+        try:
+            root.destroy()
+        except Exception:
             pass
 
 
@@ -2254,10 +2400,19 @@ def main():
         test_alert_before_english,
         test_dev_label_parse,
         test_doctor_handles_bad_device_number,
-    test_doctor_ports_tell_busy_from_healthy,
-    test_args_to_cli_passes_firered_timeout,
-    test_run_extra_args_override_config,
-    test_session_finds_grandchildren,
+        test_doctor_ports_tell_busy_from_healthy,
+        test_args_to_cli_passes_firered_timeout,
+        test_run_extra_args_override_config,
+        test_session_finds_grandchildren,
+        test_cut_repetition_keeps_case_and_punctuation,
+        test_latency_csv_escapes_quotes,
+        test_read_wav_rejects_stereo,
+        test_tts_chunk_resample_is_continuous,
+        test_skip_resample_advances_state,
+        test_pipeline_exit_code_on_error,
+        test_pairs_by_tag_bounded,
+        test_resolve_path_expands_user,
+        test_clipboard_still_copies,
     test_gui_smoke,
         test_gui_alert_controls,
         test_gui_autosave,
