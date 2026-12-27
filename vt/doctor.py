@@ -184,9 +184,17 @@ def check_ports(cfg):
         ls = cfg["llama_server"]
         if llamactl.port_busy(ls["host"], ls["port"]):
             busy.append(f"{ls['host']}:{ls['port']}(llama)")
-    if busy:
-        return Check(OK, "端口", "被占用: " + ", ".join(busy) + "(可能是服务在跑)")
-    return Check(OK, "端口", "无冲突")
+    if not busy:
+        return Check(OK, "端口", "无冲突")
+    # 端口被占不一定是坏事: llama-server 自己跑着就是占着的。
+    # 分清"服务在跑"(OK)和"被别的程序占了但服务不通"(警告)。
+    healthy = False
+    if cfg["mt"]["backend"] == "llama":
+        healthy, _ = llamactl.health(cfg["mt"]["llama_url"], timeout=1.0)
+    if healthy:
+        return Check(OK, "端口", "被占用: " + ", ".join(busy) + "(llama-server 在跑)")
+    return Check(WARN, "端口", "被占用: " + ", ".join(busy) + "(但 llama-server 不通)",
+                 "可能是别的程序占了这个端口; 换个端口, 或先把它关掉")
 
 
 # --------------------------------------------------------------------- 组装
