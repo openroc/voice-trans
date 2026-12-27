@@ -29,6 +29,8 @@ DEFAULTS = {
             "exe": "",
             "mode": "server",
             "url": "",
+            "timeout": 30.0,     # 单次转写请求超时(秒)
+            "retries": 2,        # 转写请求失败重试次数(只对 5xx/网络错误)
         },
     },
     "mt": {
@@ -317,8 +319,8 @@ def build_args(cfg, overrides=None):
         firered_exe=(fr["exe"] or None),
         firered_mode=fr["mode"],
         firered_url=(fr["url"] or None),
-        firered_timeout=30.0,
-        firered_retries=2,
+        firered_timeout=float(fr.get("timeout", 30.0)),
+        firered_retries=int(fr.get("retries", 2)),
         threads=int(a["threads"]),
         list_devices=False,
         check=False,
@@ -378,6 +380,9 @@ def args_to_cli(ns):
     argv += ["--firered-mode", ns.firered_mode]
     if ns.firered_url:
         argv += ["--firered-url", str(ns.firered_url)]
+    # 超时/重试以前是写死的, 界面上改不了 —— 现在跟着配置走
+    argv += ["--firered-timeout", str(ns.firered_timeout)]
+    argv += ["--firered-retries", str(ns.firered_retries)]
     argv += ["--threads", str(ns.threads)]
     return argv
 
