@@ -770,22 +770,35 @@ class JobQueue:
         self.q = collections.deque()
         self.gen = 0
         self.lock = threading.Lock()
+        # 条件变量和 lock 是同一把锁: worker 可以在 take() 里睡着等新句,
+        # 来了立刻醒, 不用每 50ms 轮询一次(那会让每句白白多等 0~50ms)
+        self.cond = threading.Condition(self.lock)
 
     def put(self, zh, meta):
         """新识别出来的句子入队尾(带上当前 generation)."""
-        with self.lock:
+        with self.cond:
             self.q.append((self.gen, zh, meta))
+            self.cond.notify()
 
     def front_needs_silence(self):
         """队首是不是"被打断、要等停口"的句子."""
         with self.lock:
             return bool(self.q and self.q[0][2].get("wait_silence"))
 
-    def take(self):
-        """取下队首任务; 没有就返回 None."""
-        with self.lock:
-            if not self.q:
-                return None
+    def take(self, timeout=0.0):
+        """取下队首任务; 没有就等 timeout 秒, 还没有返回 None.
+
+        以前这里是"取不到就返回 None", 由 worker 睡 50ms 再来一次 ——
+        每句都要多等 0~50ms 才轮得到它。现在用条件变量等着, 一有句子
+        立刻就被唤醒。
+        """
+        deadline = time.monotonic() + max(0.0, timeout)
+        with self.cond:
+            while not self.q:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    return None
+                self.cond.wait(left)
             item = self.q.popleft()
             item[2].pop("wait_silence", None)
             return item
@@ -822,8 +835,9 @@ class JobQueue:
             return len(self.q)
 
     def clear(self):
-        with self.lock:
+        with self.cond:
             self.q.clear()
+            self.cond.notify()      # 叫醒在等的 worker(它会发现队列空了)
 
     def pending(self):
         with self.lock:
@@ -1720,10 +1734,9 @@ def run_live(args):
                 if jobs.front_needs_silence() and time.perf_counter() - last_voice_t[0] < 1.0:
                     time.sleep(0.05)
                     continue
-                item = jobs.take()
+                item = jobs.take(timeout=0.05)
                 if item is None:
-                    time.sleep(0.05)
-                    continue
+                    continue        # 只是超时, 回去看看停机标志
                 if stop_flag.is_set():
                     continue
                 job_gen, zh, meta = item
