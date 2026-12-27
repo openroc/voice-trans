@@ -61,8 +61,9 @@ def start_llama(cfg, timeout=90.0):
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     logdir = os.path.join(root, "tools")
     os.makedirs(logdir, exist_ok=True)
-    out_path = os.path.join(logdir, "llama_server_8090.out")
-    err_path = os.path.join(logdir, "llama_server_8090.log")
+    # 日志名跟着配置的端口走: 换了端口还写进 llama_server_8090.log 会看混
+    out_path = os.path.join(logdir, f"llama_server_{ls['port']}.out")
+    err_path = os.path.join(logdir, f"llama_server_{ls['port']}.log")
 
     argv = [exe, "-m", model, "--host", str(ls["host"]),
             "--port", str(ls["port"])] + [str(a) for a in ls["args"]]
