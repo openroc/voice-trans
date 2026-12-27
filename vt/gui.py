@@ -6,6 +6,7 @@
 - 中英对照模型: vt/pairs.py
 - 日志缓冲: vt/logbuf.py
 - 配置/预检: vt/config.py, vt/doctor.py
+- 配色: vt/theme.py(浅色/深色两套, 工具栏「主题」下拉切换)
 
 实现要点:
 - 核心链路不动: 界面只是拼出 pipeline.py 的命令行, 用子进程跑(音频/声卡/模型都在那边,
@@ -30,6 +31,7 @@ from . import doctor as doc
 from . import logbuf as logbufmod
 from . import pairs as pairsmod
 from . import session as sessionmod
+from . import theme as thememod
 
 try:                      # 托盘只在 Windows 上有; 其它平台直接没有这个功能
     from . import tray as traymod
@@ -37,8 +39,6 @@ except Exception:         # pragma: no cover
     traymod = None
 
 ROOT = cfgmod.ROOT
-
-LEVEL_COLOR = {doc.OK: "#1a7f37", doc.WARN: "#9a6700", doc.ERROR: "#cf222e"}
 
 DEV_DEFAULT = "系统默认"
 
@@ -70,6 +70,9 @@ class App:
 
         self.config_path = config_path or cfgmod.CONFIG_PATH
         self.cfg, self.cfg_note = cfgmod.load_config(self.config_path)
+        # 配色: 配置里存 "light"/"dark"/"system", 这里先算成实际的 light/dark
+        self.theme_pref = (self.cfg.get("ui") or {}).get("theme") or "light"
+        self.theme = thememod.Theme(thememod.resolve(self.theme_pref))
         self.vars = {}
         self._suspend = False        # 程序化改变量时不要触发自动保存
         self._autosave_job = None
@@ -90,6 +93,7 @@ class App:
         self.log_win = None         # 日志窗口(Toplevel)
         self.pairs = None             # 中英对照(Text, 自己按宽度折行)
         self._evt_err_shown = False  # 事件读失败只报一次(每轮重置)
+        self._status_color = "muted"  # 状态灯用的语义名(换主题时重刷)
         self._hint_job = None       # 提示文字的复位定时器
 
         self._build()
@@ -98,7 +102,7 @@ class App:
         self.refresh_devices(quiet=True)   # 自动填好设备下拉框(失败就静默)
         self._watch_vars()                 # 界面改了自动存盘
         self._setup_tray()
-        self._set_status("空闲", "gray")
+        self._set_status("空闲", "muted")
         try:                       # 窗口/任务栏也用同一个图标
             ico = os.path.join(ROOT, "vt", "assets", "vt.ico")
             if os.path.isfile(ico):
@@ -189,10 +193,11 @@ class App:
 
     # ------------------------------------------------------------------ 界面
     def _build(self):
+        # 先把配色刷上去(建控件之前), 后面的控件直接就是对的颜色
+        self.theme.apply(self.root)
+
         outer = ttk.Frame(self.root, padding=8)
         outer.pack(fill="both", expand=True)
-
-        ttk.Style(self.root).configure("hint.TLabel", foreground="#57606a")
 
         bar = ttk.Frame(outer)
         bar.pack(fill="x")
@@ -214,6 +219,15 @@ class App:
         ttk.Separator(bar, orient="vertical").pack(side="right", fill="y", padx=10)
         ttk.Button(bar, text="查看日志", command=self.show_log_window).pack(side="right", padx=2)
         ttk.Button(bar, text="清空日志", command=self.clear_log).pack(side="right", padx=2)
+        ttk.Separator(bar, orient="vertical").pack(side="right", fill="y", padx=10)
+        # 主题切换: 浅色 / 深色 / 跟随系统
+        self.theme_var = tk.StringVar(
+            value=thememod.VALUE_TO_LABEL.get(self.theme_pref, "浅色"))
+        ttk.Label(bar, text="主题").pack(side="right", padx=(0, 4))
+        self.theme_cb = ttk.Combobox(bar, textvariable=self.theme_var, state="readonly",
+                                     width=8, values=[label for label, _ in thememod.CHOICES])
+        self.theme_cb.pack(side="right")
+        self.theme_cb.bind("<<ComboboxSelected>>", self._on_theme_selected)
 
         body = ttk.PanedWindow(outer, orient="horizontal")
         body.pack(fill="both", expand=True, pady=(8, 0))
@@ -254,10 +268,51 @@ class App:
         self.pairs.configure(yscrollcommand=sb.set)
         sb.pack(side="right", fill="y")
         self.pairs.pack(side="left", fill="both", expand=True)
-        self.pairs.tag_config("zh", foreground="#1f2328", spacing1=6)
-        self.pairs.tag_config("en", foreground="#0969da", lmargin1=14)
-        self.pairs.tag_config("err", foreground="#cf222e")
+        self.pairs.tag_config("zh", spacing1=6)
+        self.pairs.tag_config("en", lmargin1=14)
+        self.paint_all()
         self.pairs.bind("<Button-1>", self._on_pairs_click)
+
+    # ------------------------------------------------------------------ 配色
+    def _on_theme_selected(self, event=None):
+        """主题下拉被选中: 立刻换色并存进配置。"""
+        label = self.theme_var.get()
+        pref = thememod.LABEL_TO_VALUE.get(label, "light")
+        if pref == self.theme_pref:
+            return
+        self.apply_theme(pref)
+
+    def paint_all(self):
+        """把配色刷到所有 ttk 管不到的地方(换主题后要重刷一遍)。
+
+        tk.Text、Tk/Toplevel 的 background、下拉列表都不归 ttk 管, 只能一个个 configure。
+        """
+        self.theme.paint_window(self.root)
+        self.theme.paint_window(self.log_win)
+        self.theme.paint_text(self.pairs, {"zh": "fg", "en": "accent", "err": "err"})
+        self.theme.paint_text(getattr(self, "dev_list", None))
+        self.theme.paint_text(self.log, {"err": "err", "warn": "warn", "dim": "muted"})
+        self.theme.paint_comboboxes(self.root)
+
+    def apply_theme(self, pref):
+        """切主题: pref = light / dark / system。立刻生效并记进配置。"""
+        self.theme_pref = pref if pref in ("light", "dark", "system") else "light"
+        # 复用同一个 Theme 对象: 它记得切深色之前用的是哪个系统主题, 切回来能还原
+        self.theme.set_name(thememod.resolve(self.theme_pref))
+        self.theme.apply(self.root)
+        self.paint_all()
+        # 状态灯和提示文字的颜色也要跟着换
+        self._set_status(self.status_text.cget("text"), self._status_color)
+        if self.hint_var.get() == "点英文即可复制":
+            self.hint_label.configure(foreground=self.theme.semantic("muted"))
+        # 记进配置(存的是 light/dark/system, 不是解析出来的实际值)
+        try:
+            cfg = self.collect()          # 连界面上的其它改动一起存, 别覆盖掉
+            cfg.setdefault("ui", {})["theme"] = self.theme_pref
+            cfgmod.save_config(cfg, self.config_path)
+            self.cfg = cfg
+        except OSError as e:
+            self._log(f"保存主题失败: {e}", "err")
 
     def _var(self, key, default):
         v = tk.StringVar(value=str(default))
@@ -356,6 +411,7 @@ class App:
         r += 1
         self.dev_list = tk.Text(p, height=6, font=("Consolas", 8), state="disabled")
         self.dev_list.grid(row=r, column=0, columnspan=2, sticky="ew", pady=(2, 8))
+        self.theme.paint_text(self.dev_list)
         r += 1
         r = self._row(p, r, "TTS 音色目录", self._var("tts.model_dir", t["model_dir"]), width=44)
         ttk.Button(p, text="…", width=3,
@@ -664,6 +720,11 @@ class App:
         cfg, note = cfgmod.load_config(self.config_path)
         self.cfg = cfg
         self._load_into_form()
+        # 配置里可能改了主题, 跟着换
+        pref = (cfg.get("ui") or {}).get("theme") or "light"
+        self.theme_var.set(thememod.VALUE_TO_LABEL.get(pref, "浅色"))
+        if pref != self.theme_pref:
+            self.apply_theme(pref)
         self._log("配置已重新加载" + (f" ({note})" if note else ""))
 
     # ------------------------------------------------------------------ 自动存盘
@@ -728,7 +789,7 @@ class App:
             self._log(f"启动失败: {e}", "err")
             messagebox.showerror("启动失败", str(e))
             return
-        self._set_status("运行中", "#1a7f37")
+        self._set_status("运行中", "ok")
 
     def _pump_ui(self):
         """停止子进程时喂给会话层的回调: 等的过程中界面别僵住。"""
@@ -747,7 +808,7 @@ class App:
             self.session.stop(pump=self._pump_ui)
         finally:
             self._stopping = False
-        self._set_status("空闲", "gray")
+        self._set_status("空闲", "muted")
         if self._quit_after_stop:
             # 停止过程中点过「退出」: 现在子进程已经停了, 接着退
             self._quit_after_stop = False
@@ -845,7 +906,7 @@ class App:
         self._quit_started = True
         try:
             if running:
-                self._set_status("正在退出 …", LEVEL_COLOR[doc.WARN])
+                self._set_status("正在退出 …", "warn")
                 try:
                     self.root.update_idletasks()   # 先把状态刷出来(下面要阻塞几秒)
                 except Exception:
@@ -880,8 +941,14 @@ class App:
 
     # ------------------------------------------------------------------ 输出
     def _set_status(self, text, color):
+        """状态灯 + 文字。
+
+        color 是语义名("ok"/"warn"/"err"/"muted"), 实际颜色由当前配色决定,
+        换主题时不用改这里。
+        """
+        self._status_color = color
         self.status_text.configure(text=text)
-        self.status_lamp.configure(foreground=color)
+        self.status_lamp.configure(foreground=self.theme.semantic(color))
 
     def _log(self, text, tag=None):
         self.logbuf.add(text, tag)
@@ -909,6 +976,7 @@ class App:
         win = tk.Toplevel(self.root)
         win.title("vt 日志")
         win.geometry("920x460")
+        self.theme.paint_window(win)
         # 摆到主窗口右边一点, 别整个盖住主窗口
         try:
             self.root.update_idletasks()
@@ -922,12 +990,10 @@ class App:
         text.configure(yscrollcommand=sb.set)
         sb.pack(side="right", fill="y")
         text.pack(side="left", fill="both", expand=True)
-        text.tag_config("err", foreground="#cf222e")
-        text.tag_config("warn", foreground="#9a6700")
-        text.tag_config("dim", foreground="#57606a")
         win.protocol("WM_DELETE_WINDOW", self._close_log_window)
         self.log_win = win
         self.log = text
+        self.theme.paint_text(text, {"err": "err", "warn": "warn", "dim": "muted"})
         self.logbuf.flushed = 0
         self._flush_log()      # 把历史补上(窗口之前关着的时候也有内容)
 
@@ -1028,8 +1094,8 @@ class App:
 
     def _flash_hint(self, text, err=False):
         self.hint_var.set(text)
-        color = "#cf222e" if err else "#1a7f37"
-        self.hint_label.configure(foreground=color)
+        color = "err" if err else "ok"
+        self.hint_label.configure(foreground=self.theme.semantic(color))
         if self._hint_job is not None:
             try:
                 self.root.after_cancel(self._hint_job)
@@ -1040,7 +1106,7 @@ class App:
     def _reset_hint(self):
         self._hint_job = None
         self.hint_var.set("点英文即可复制")
-        self.hint_label.configure(foreground="#57606a")
+        self.hint_label.configure(foreground=self.theme.semantic("muted"))
 
     # ------------------------------------------------------------------ 事件通道
     def _on_event(self, obj):
@@ -1098,7 +1164,7 @@ class App:
             # 子进程退了(它的 stdout 收到 EOF), 事件文件这时候才没人写了, 可以收掉
             code, exited = self.session.take_exit()
             if exited:
-                self._set_status("空闲", "gray")
+                self._set_status("空闲", "muted")
                 self._log(f"—— 进程退出 (code={code}) ——", "dim")
                 self.session.cleanup()
         finally:
