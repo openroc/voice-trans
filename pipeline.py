@@ -1344,6 +1344,10 @@ class Tts:
 
                 def cb(samples, progress):
                     nonlocal t_first, alert_done
+                    # sherpa-onnx 这个回调的语义(本机 1.13.8 实测): 返回 0 = 立刻停止生成,
+                    # 返回非 0 = 继续往下生成。官方 docstring 写的是 "non-zero value to
+                    # stop generation early", 与实际实现相反 —— 别照着文档改,
+                    # 改成"统一返回非 0"会让抢话打断失效(合成停不下来)。
                     if should_stop and should_stop():
                         return 0
                     arr = np.asarray(samples, dtype=np.float32).reshape(-1)
