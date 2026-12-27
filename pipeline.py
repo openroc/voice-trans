@@ -27,6 +27,7 @@ import subprocess
 import sys
 import threading
 import time
+import traceback
 import urllib.error
 import urllib.request
 import wave
@@ -2216,14 +2217,23 @@ def main():
     try:
         if args.list_devices:
             print(sd.query_devices())
-            return
+            return 0
         if args.check:
             check(args)
-            return
+            return 0
         if args.file:
             run_file(args)
-            return
+            return 0
         run_live(args)
+        return 0
+    except KeyboardInterrupt:
+        # Ctrl+C: 130 是常见的"被中断"退出码
+        return 130
+    except Exception:
+        # 退出码要能区分成败(以前一律返回 None -> sys.exit(None) = 0,
+        # 出错了也看不出来)。出错时把完整栈打出来, 退出码给 1。
+        traceback.print_exc()
+        return 1
     finally:
         if log_fh is not None:
             log_fh.close()
