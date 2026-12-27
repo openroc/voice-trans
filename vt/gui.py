@@ -1050,7 +1050,7 @@ class App:
                 pass
 
 
-def main():
+def main(config_path=None):
     root = tk.Tk()
-    app = App(root)
+    app = App(root, config_path=config_path)
     root.mainloop()
