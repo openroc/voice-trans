@@ -48,6 +48,32 @@ SAMPLE_RATE = 16000
 FRAME_MS = 100
 FRAME_SIZE = SAMPLE_RATE * FRAME_MS // 1000
 
+# 麦克风块队列的上限(块): 100 块 = 10 秒音频。
+# 消费端(主循环)万一卡住, 队列满了就丢最老的块 —— 宁可少听几句,
+# 也不能让积压无限涨(那样延迟会越滚越大, 而且内存一直涨)。
+AUDIO_QUEUE_MAX = 100
+
+
+def _enqueue_audio(q, arr, warn=None):
+    """麦克风块进队列; 队列满了就丢最老的块, 保证延迟有界。
+
+    返回 True 表示这次真的丢了一块(调用方可以据此提示一次)。
+    warn: 可选的一次性提示回调。
+    """
+    try:
+        q.put_nowait(arr)
+        return False
+    except queue.Full:
+        pass
+    try:
+        q.get_nowait()
+        q.put_nowait(arr)
+    except (queue.Empty, queue.Full):
+        return False
+    if warn is not None:
+        warn()
+    return True
+
 # run_live 运行时会把"停止"事件挂在这里, 外部(比如跑分脚本)可以主动结束流水线
 LIVE_STOP = None
 
@@ -1713,15 +1739,23 @@ def run_live(args):
                   f"(还没解出内容时的保护性下限)")
         print("说中文, 停顿后听英文. Ctrl+C 退出.\n")
 
-        audio_q = queue.Queue()
+        audio_q = queue.Queue(maxsize=AUDIO_QUEUE_MAX)
         jobs = JobQueue()
         playing = threading.Event()
         rec = LatencyRecorder(getattr(args, "latency_csv", None))
         # 界面用的结构化事件通道(可选): 每句一个 id, 中文和英文按 id 配对
         seq = 0
+        audio_drop_warned = [False]
+
+        def warn_audio_drop():
+            if not audio_drop_warned[0]:
+                audio_drop_warned[0] = True
+                print(f"[mic] 消费端跟不上, 队列超过 {AUDIO_QUEUE_MAX} 块, 开始丢最老的音频")
 
         def on_audio(indata, frames, time_info, status):
-            audio_q.put(indata[:, 0].copy())
+            # 这个回调跑在声卡自己的线程里, 不能阻塞(阻塞了会丢音频);
+            # 队列满了就丢最老的块, 保证延迟有界
+            _enqueue_audio(audio_q, indata[:, 0].copy(), warn=warn_audio_drop)
 
         interrupt = threading.Event()
         last_voice_t = [0.0]   # 最后一次检测到人声的时间(worker 用它判断用户说完没)
