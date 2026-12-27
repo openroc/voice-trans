@@ -24,7 +24,9 @@ def _ensure_path():
 
 def cmd_gui(args, cfg):
     from . import gui
-    gui.main()
+    # 把 --config 传下去: 不传的话界面会回落到仓库里的 config.toml,
+    # 跟命令行给的路径对不上(静默用错配置)
+    gui.main(config_path=args.config)
 
 
 def cmd_doctor(args, cfg):
