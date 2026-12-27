@@ -196,6 +196,10 @@ class Session:
                 self.log(f"已退出 (code={proc.returncode})")
                 return
             self.log("还是没退, 强制结束", "warn")
+            # pipeline.py 被硬杀(terminate/kill)时来不及走自己的清理,
+            # 它拉起来的 crispasr 就成了孤儿, 继续占着 ~1.4GB 显存。
+            # 先记下这次拉起来的那些(只认父进程是它的), 杀完 pipeline 再收掉。
+            kids = self._crispasr_children(proc.pid)
             try:
                 proc.terminate()
             except OSError:
@@ -205,6 +209,9 @@ class Session:
                     proc.kill()
                 except OSError:
                     pass
+            if kids:
+                self.log("收掉残留的 crispasr: " + ", ".join(str(k) for k in kids), "warn")
+                self._kill_pids(kids)
         finally:
             self._drop_stop_file()
 
@@ -215,6 +222,57 @@ class Session:
             except OSError:
                 pass
             self.stop_file = None
+
+    # ------------------------------------------------------- 残留的孙进程
+    def _crispasr_children(self, parent_pid, names="crispasr"):
+        """祖先链里有 parent_pid 的那些 crispasr(PID 列表)。
+
+        为什么看祖先链而不是直接看父进程: .venv\\Scripts\\python.exe 是个
+        转发器, 它自己还会再起一个真正的解释器, 所以 crispasr 的父进程
+        是那个解释器, 不是我们拿到的 PID。只认祖先链才不会漏。
+
+        只认祖先链里有我们这个的 —— 不然会误杀手工起的、或者别的实例的
+        crispasr。父进程已经死了也能查: Windows 不会把子进程"过继"给别人,
+        ParentProcessId 还指着原来那个(可能已经不存在的) PID。
+        """
+        try:
+            ps = ("Get-CimInstance Win32_Process | "
+                  "ForEach-Object { \"$($_.Name)|$($_.ProcessId)|$($_.ParentProcessId)\" }")
+            out = subprocess.run(["powershell", "-NoProfile", "-Command", ps],
+                                 capture_output=True, text=True, timeout=30).stdout
+        except Exception as e:
+            self.log(f"查不到残留的 crispasr: {e}", "warn")
+            return []
+        parent = int(parent_pid)
+        ppid = {}
+        cands = []
+        for line in out.splitlines():
+            parts = line.split("|")
+            if len(parts) != 3 or not parts[1].isdigit() or not parts[2].isdigit():
+                continue
+            name, pid, pp = parts[0], int(parts[1]), int(parts[2])
+            ppid[pid] = pp
+            if name.lower().startswith(names.lower()):
+                cands.append(pid)
+        hit = []
+        for pid in cands:
+            cur, hops = ppid.get(pid), 0
+            while cur and hops < 16:
+                if cur == parent:
+                    hit.append(pid)
+                    break
+                cur = ppid.get(cur)
+                hops += 1
+        return hit
+
+    def _kill_pids(self, pids):
+        """按 PID 收掉进程(连它的子进程一起)。"""
+        for pid in pids:
+            try:
+                subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"],
+                               capture_output=True, text=True, timeout=20)
+            except Exception:
+                pass
 
     # ------------------------------------------------------------------ 收尾
     def cleanup(self):
