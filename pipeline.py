@@ -1183,6 +1183,74 @@ def load_wav_mono(path):
     return np.asarray(x, dtype=np.float32), sr
 
 
+class OutputSink:
+    """输出设备流: 整场只开一次, 每句都往里写。
+
+    以前每合成一句就开一次 sd.OutputStream、播完关一次: 开流要跟声卡握手
+    (共享模式的设备上尤其慢), 句与句之间还会把设备放掉再抢回来 ——
+    共享模式下别的程序可能在中间抢到设备, 于是句子的开头会被吃掉或者
+    听见"咔"一声。
+
+    现在整场共用一个流:
+    - open():  第一次真正打开; 之后只是重新 start(被打断之后流是停着的)
+    - abort(): 打断时丢掉声卡缓冲里还没播完的音频(抢话要立刻闭嘴)
+    - close(): 整场结束时关掉
+
+    注意 abort 之后不立刻 start: 那时候可能还有别的线程正卡在 write() 里,
+    抢着 start 容易出事; 下一句开头 open() 会把它重新拉起来。
+    """
+
+    def __init__(self, opener, device=None, preferred_sr=22050):
+        self._opener = opener          # (device, sr) -> (stream, sr, channels)
+        self.device = device
+        self.preferred_sr = preferred_sr
+        self.stream = None
+        self.sr = None
+        self.ch = 1
+        self._lock = threading.Lock()
+
+    def open(self):
+        """拿到能写的流; 返回 (stream, sr, channels)。"""
+        with self._lock:
+            if self.stream is None:
+                self.stream, self.sr, self.ch = self._opener(self.device, self.preferred_sr)
+            else:
+                try:
+                    # 流已经在跑的时候 start 不会报错(sounddevice 认这个错)
+                    self.stream.start()
+                except Exception:
+                    pass
+            return self.stream, self.sr, self.ch
+
+    def abort(self):
+        """打断: 丢掉声卡缓冲里还没播完的音频(下次 open 会重新 start)。"""
+        with self._lock:
+            s = self.stream
+            if s is None:
+                return
+            try:
+                s.abort()
+            except Exception:
+                pass
+
+    def close(self):
+        """整场结束: 关掉流。"""
+        with self._lock:
+            s = self.stream
+            self.stream = None
+            self.sr = None
+            if s is None:
+                return
+            try:
+                s.stop()
+            except Exception:
+                pass
+            try:
+                s.close()
+            except Exception:
+                pass
+
+
 class Tts:
     def __init__(self, model_dir=DEFAULT_TTS_DIR, num_threads=4,
                  alert_wav=None, alert_delay=0.0):
@@ -1216,6 +1284,10 @@ class Tts:
                       f"-> 英文前等 {self.alert_delay:.1f}s")
             else:
                 print(f"[TTS ] 提示音不可用, 这次不放: {alert_wav}")
+
+    def make_sink(self, device=None):
+        """整场共用的输出流(见 OutputSink)。"""
+        return OutputSink(self._open_output_stream, device, self.sample_rate)
 
     def _open_output_stream(self, device, preferred_sr):
         # Prefer device default rate first (VoiceMeeter/virtual devices often expect 48000Hz).
@@ -1308,11 +1380,14 @@ class Tts:
             time.sleep(0.02)
         return True
 
-    def synth(self, text, should_stop=None, play=False, out_holder=None, out_device=None):
+    def synth(self, text, should_stop=None, play=False, out_holder=None, out_device=None,
+              sink=None):
         """Synthesize text in punctuation chunks. Returns (samples, sr, t_first_chunk, n_chunks).
 
         When play=True, each chunk is played as it is generated (lower first-audio latency).
         should_stop() can abort generation/playback (used for barge-in).
+
+        sink: 给了就用这个共用流(整场只开一次); 不给就自己开一个、用完关掉。
         """
         text = " ".join(str(text).split()).strip()
         # 空/纯噪声文本不送 TTS, 否则会合成出很短的怪音
@@ -1333,7 +1408,10 @@ class Tts:
         alert_done = False
 
         if play and chunks:
-            out, out_sr, out_ch = self._open_output_stream(out_device, sr)
+            if sink is not None:
+                out, out_sr, out_ch = sink.open()
+            else:
+                out, out_sr, out_ch = self._open_output_stream(out_device, sr)
             if out_holder is not None:
                 out_holder["stream"] = out
 
@@ -1372,17 +1450,24 @@ class Tts:
             if out_holder is not None and out_holder.get("stream") is out:
                 out_holder["stream"] = None
             if out is not None:
-                try:
+                if sink is not None:
+                    # 共用的流不能关(下一句还要用); 只是被打断的时候,
+                    # 把声卡里还没播完的那截丢掉, 不然抢话之后还会把旧句子的
+                    # 尾巴接着放出来
                     if should_stop and should_stop():
-                        out.abort()
-                    else:
-                        out.stop()
-                except Exception:
-                    pass
-                try:
-                    out.close()
-                except Exception:
-                    pass
+                        sink.abort()
+                else:
+                    try:
+                        if should_stop and should_stop():
+                            out.abort()
+                        else:
+                            out.stop()
+                    except Exception:
+                        pass
+                    try:
+                        out.close()
+                    except Exception:
+                        pass
 
         merged = np.concatenate(all_samples) if all_samples else np.zeros((0,), dtype=np.float32)
         return merged, sr, t_first, n_done
@@ -1579,6 +1664,7 @@ def _start_stop_file_watcher(stop_flag):
 def run_live(args):
     asr = None
     rec = None
+    sink = None
     # 停止信号必须从最早就有人听: 启动阶段(make_asr 要拉起 crispasr、加载模型,
     # 可能十几秒)也要能停下来, 否则只能被硬杀, 进程里的清理代码不会执行
     stop_flag = threading.Event()
@@ -1599,6 +1685,8 @@ def run_live(args):
         tts = Tts(model_dir=args.tts_model_dir,
                    alert_wav=getattr(args, "alert_wav", None),
                    alert_delay=getattr(args, "alert_delay", 0.0))
+        # 输出流整场共用一个: 不再每合成一句就开一次、声卡关一次
+        sink = tts.make_sink(device=args.out_device)
         if stop_flag.is_set():
             print("启动阶段收到停止信号, 退出")
             return
@@ -1622,7 +1710,6 @@ def run_live(args):
             audio_q.put(indata[:, 0].copy())
 
         interrupt = threading.Event()
-        current_out = {"stream": None}
         last_voice_t = [0.0]   # 最后一次检测到人声的时间(worker 用它判断用户说完没)
 
         def worker():
@@ -1679,8 +1766,7 @@ def run_live(args):
                         en,
                         should_stop=lambda: stop_flag.is_set() or interrupt.is_set() or (job_gen != jobs.gen),
                         play=True,
-                        out_holder=current_out,
-                        out_device=args.out_device,
+                        sink=sink,
                     )
                     t_tts = time.perf_counter() - t0
                     with jobs.lock:
@@ -1723,7 +1809,6 @@ def run_live(args):
                     print(f"[!!] 这句处理失败: {e}")
                 finally:
                     playing.clear()
-                    current_out["stream"] = None
 
         th = threading.Thread(target=worker, daemon=True)
         th.start()
@@ -1748,12 +1833,8 @@ def run_live(args):
             # 注意: 不清队列 —— 排队没播的句子要留着, 等播完继续播
             # gen++ 和 interrupt.set() 必须在同一把锁里(见 JobQueue.bump 的说明)
             kept = jobs.bump(extra=interrupt.set)
-            s = current_out.get("stream")
-            if s is not None:
-                try:
-                    s.abort()
-                except Exception:
-                    pass
+            # 声卡里还没播完的那截丢掉(抢话要立刻闭嘴); 共用的流下一句会重新拉起来
+            sink.abort()
             if not barge_reported:
                 extra = f"，排队的 {kept} 句留着稍后播" if kept else ""
                 print(f"         [打断] 停止播报{extra}")
@@ -1864,10 +1945,13 @@ def run_live(args):
                 stop_flag.set()
                 interrupt.set()
                 clear_jobs()
-                s = current_out.get("stream")
-                if s is not None:
+                if sink is not None:
                     try:
-                        s.abort()
+                        sink.abort()      # 别让没播完的音频留在声卡里
+                    except Exception:
+                        pass
+                    try:
+                        sink.close()
                     except Exception:
                         pass
                 if hasattr(asr, "close"):
