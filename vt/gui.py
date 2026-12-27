@@ -113,6 +113,7 @@ class App:
                   + (f"  ({self.cfg_note})" if self.cfg_note else ""))
         self._log(f"Python: {sys.executable}")
         root.protocol("WM_DELETE_WINDOW", self.on_close)
+        self._bind_titlebar(root)
         root.after(100, self._tray_poll)   # 心跳: 让 Tk 醒着泵托盘消息
         root.after(120, self._pump)        # 把子进程输出刷到日志框
 
@@ -274,6 +275,48 @@ class App:
         self.pairs.bind("<Button-1>", self._on_pairs_click)
 
     # ------------------------------------------------------------------ 配色
+    def _bind_titlebar(self, window):
+        """窗口显示出来时, 把标题栏/边框的颜色跟系统说清楚。
+
+        窗口刚建好的时候系统还没把外壳窗口画出来, 这时候跟系统说「用暗色
+        画标题栏」它听不见 —— 得等 <Map>(窗口真的显示出来) 再说一次。
+
+        <Map> 那一刻窗口还在被系统摆弄, 不能直接去改它大小(改大了会出
+        乱子), 所以只先设上属性, 真正的重画推到空闲的时候再做。
+
+        空闲时那次重画只做一遍: 之后每次最大化/最小化都触发 <Map>, 要是
+        每次都抖一下, 窗口会一直闪。
+        """
+        if window is None:
+            return
+        state = {"pending": False, "done": False}
+
+        def on_map(event=None):
+            if event is not None and getattr(event, "widget", None) is not window:
+                return
+            dark = self.theme.dark
+            # 返回 False 表示正在改(或者这系统不支持), 这时候别再排活
+            if not thememod.set_titlebar_dark(window, dark, refresh=False):
+                return
+            if state["pending"] or state["done"]:
+                return
+            state["pending"] = True
+
+            def later():
+                state["pending"] = False
+                state["done"] = True
+                thememod.set_titlebar_dark(window, dark)
+
+            try:
+                window.after_idle(later)
+            except tk.TclError:
+                state["pending"] = False
+
+        try:
+            window.bind("<Map>", on_map, add="+")
+        except tk.TclError:
+            pass
+
     def _on_theme_selected(self, event=None):
         """主题下拉被选中: 立刻换色并存进配置。"""
         label = self.theme_var.get()
@@ -976,6 +1019,7 @@ class App:
         win = tk.Toplevel(self.root)
         win.title("vt 日志")
         win.geometry("920x460")
+        self._bind_titlebar(win)
         self.theme.paint_window(win)
         # 摆到主窗口右边一点, 别整个盖住主窗口
         try:
