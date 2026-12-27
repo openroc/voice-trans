@@ -23,7 +23,7 @@
 本机实测（GTX 1080 + MiniCPM5-2B Q4_K_M）：实时模式从「停口」到「听见英文」约 **3.2~3.5s**，
 其中端点等待 1.2s 是最大的一块。详见 [分环节延时评估](#分环节延时评估)。
 
-代码怎么分层、谁依赖谁、界面和 `pipeline.py` 之间有哪些约定，见 [ARCHITECTURE.md](ARCHITECTURE.md)。
+代码怎么分层、谁依赖谁、界面和 `pipeline.py` 之间有哪些约定，见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
 
 <p align="center">
   <img src="screenshots/Screenshot-vt-0.jpg" width="720" alt="vt 主界面：左边参数页签（ASR / 翻译 / 音频 / TTS），右边中英对照">
@@ -323,7 +323,7 @@ Invoke-WebRequest -Uri https://hf-mirror.com/csukuangfj/vad/resolve/main/silero_
   转发器，PE 子系统其实是「控制台」而不是 GUI，`start` 它会分配一个可见控制台，
   黑窗口会一直挂到界面退出。
 - 其它实现上的坑（托盘事件码、`tk.Text` 折行、日志框的 `disabled` 状态等）记在
-  [ARCHITECTURE.md](ARCHITECTURE.md) 里。
+  [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) 里。
 
 ## 命令行 vt-cli
 
@@ -418,7 +418,8 @@ voice-trans/
     config.py doctor.py llamactl.py clipboard.py tray.py
     assets/vt.ico         #   窗口 + 托盘图标
     assets/alert.wav      #   提示音素材
-  ARCHITECTURE.md         # 分层与依赖关系(改代码前扫一眼)
+  docs/                   # 文档
+    ARCHITECTURE.md       #   分层与依赖关系(改代码前扫一眼)
   requirements.txt
   config.example.toml     # 配置示例(复制成 config.toml 再改)
   screenshots/            # README 里那两张界面截图

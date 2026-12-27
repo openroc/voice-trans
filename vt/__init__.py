@@ -4,7 +4,7 @@
 - 不复制 pipeline.py 的 ASR/MT/TTS 逻辑, 只负责"选参数 -> 拼命令 -> 起进程 -> 看日志";
 - pipeline.py 保持可独立运行, 本包只当它的外壳。
 
-分层(依赖只能往下, 见 ARCHITECTURE.md):
+分层(依赖只能往下, 见 docs/ARCHITECTURE.md):
     视图层   gui.py
     会话层   session.py / events.py / pairs.py / logbuf.py
     服务层   config.py / doctor.py / llamactl.py / clipboard.py / tray.py
