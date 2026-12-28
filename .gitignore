@@ -24,3 +24,6 @@ tools/llama_server_*.out
 config.toml
 tools/vt_error.log
 tools/vt_gui.log
+
+# tinyasr (Rust 运行时, 本地验证用)
+tools/tinyasr-src/

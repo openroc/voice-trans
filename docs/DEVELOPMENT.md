@@ -45,9 +45,25 @@ uv pip install -r requirements.txt
 | `make_icon.py` | 生成 `vt/assets/vt.ico`（纯 stdlib 手搓 PNG/ICO，不引 Pillow） |
 | `build_cuda.bat` | 编译 CrispASR 的 CUDA 版（路径是写死的，换目录要改） |
 | `kill_crispasr.ps1` | 清理残留的 crispasr 进程（每个约占 1.4GB 显存） |
+| `build_tinyasr.ps1` | 编译 tinyasr 的 Windows DLL（Rust，实验用，见下） |
+| `tinyasr_probe.py` | tinyasr 本机探针：下模型 + 识别 wav/麦克风，打文本、收句延时、RTF |
 
 `tools/crispasr/`（预编译二进制）和 `tools/crispasr-src/`（源码，1.1GB）是独立仓库，
 **不入库**。
+
+### tinyasr 探针（实验，没接进主链路）
+
+TinyASR 是自定义 `.tzf` 权重 + Rust 运行时，sherpa-onnx 读不了，所以另起一套：
+
+```powershell
+.\tools\build_tinyasr.ps1                                  # 需要 rustc>=1.85 + VS Build Tools
+.venv\Scripts\python.exe tools\tinyasr_probe.py --download  # 下模型到 models/tinyasr/
+.venv\Scripts\python.exe tools\tinyasr_probe.py --wav <wav>  # 识别
+.venv\Scripts\python.exe tools\tinyasr_probe.py --mic        # 麦克风
+```
+
+`tools/tinyasr-src/`（上游源码 + 编译产物）**不入库**。上游库和模型都是 GPL-3.0，
+别把它编进要分发的程序里。
 
 ## 4. 版本钉死
 

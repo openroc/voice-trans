@@ -2,6 +2,29 @@
 
 按时间倒着记。每次改动都配了单测，条目里写了「单测从 N 项加到 M 项」。
 
+## 2026-12-28：TinyASR 可行性验证（只加探针，没接主链路）
+
+- 起因：看能不能用 [TinyASR](https://huggingface.co/TelegramMessenger/TinyASR)
+  换掉现在的 ASR。结论是**技术上可行，但暂时不接进主链路**，原因见下。
+- TinyASR 不是 ONNX/GGUF：权重是自定义 `.tzf`（INT4，Zapformer/TDT），
+  运行时是 Rust 库 `tinyasr`（C API）。sherpa-onnx 和 CrispASR 都读不了，
+  只能自己编译一个 DLL（上游 `Cargo.toml` 只有 `rlib/staticlib`，
+  `ctypes` 只能加载 DLL，得自己加 `cdylib`）。
+- 新增 `tools/build_tinyasr.ps1`（编译 DLL）和 `tools/tinyasr_probe.py`
+  （本机探针：下模型、识别 wav/麦克风，打文本/收句延时/RTF）。
+  `tools/tinyasr-src/` 和 `models/tinyasr/` 不入库。
+- 本机实测（2×E5-2680v2，AVX 路径，无 AVX2/VNNI）：
+  - 识别质量比现在的 sherpa paraformer 好一档：13s 真实录音上
+    CER 0.000（sherpa 0.062），且自带标点（sherpa 输出没标点）；
+  - 收句延迟 1.2~1.6s，和 sherpa（1.33s）一个量级；
+  - 整句解码很快：3s 句子约 260ms（RTF≈0.07），比 firered server 快；
+  - 自带端点判定很「黏」：27s 连读段落只切成 1 句，句子边界要靠外部 VAD 切
+    （就像 firered 后端那样），`--endpoint-silence` 这类参数在它那儿没有对应物。
+- 没接进主链路的理由：① 库和模型都是 GPL-3.0-or-later，本项目是 MIT，
+  分发会传染；② 只能中文，英文夹说会垮（现在的 paraformer 是中英双语）；
+  ③ 多一套 Rust 工具链 + DLL 依赖，收益（更准一点、带标点）不足以换掉现有两条路线。
+- 本次没动 `pipeline.py` 和任何主链路代码，单测仍是 347 项。
+
 ## 2026-12-27：窗口标题栏也跟着主题变
 
 - 上一条做完发现还有个漏网的：界面暗了，**窗口标题栏、边框、最小化/最大化/关闭
