@@ -79,6 +79,7 @@ class App:
         self._quitting = False
         self._quit_started = False   # 退出流程已经在跑(别再来一遍)
         self._stopping = False       # 停止流程已经在跑
+        self._starting = False       # 启动中(子进程还在加载模型, 没到"运行中")
         self._quit_after_stop = False  # 停止期间点了「退出」-> 停完再退
         self._bg = queue.Queue()     # 后台线程跑出来的结果(体检/启动 llama-server)
         self._doctor_busy = False
@@ -832,7 +833,10 @@ class App:
             self._log(f"启动失败: {e}", "err")
             messagebox.showerror("启动失败", str(e))
             return
-        self._set_status("运行中", "ok")
+        # 启动要二十几秒(模型/ASR/TTS 全加载), 这期间别装成"运行中":
+        # 等子进程打印 "[mic]" 再由 _pump 换成绿色。
+        self._starting = True
+        self._set_status("准备中 …", "warn")
 
     def _pump_ui(self):
         """停止子进程时喂给会话层的回调: 等的过程中界面别僵住。"""
@@ -845,6 +849,7 @@ class App:
         if self._stopping:
             return                      # 已经在停了, 别再来一遍
         self._stopping = True
+        self._starting = False         # 用户主动停的: 别等下当成"启动失败"
         try:
             # 进程怎么停(停止信号文件 -> CTRL_BREAK -> terminate/kill)在会话层,
             # 界面层只管把状态摆对
@@ -1192,6 +1197,10 @@ class App:
                 elif "warn" in low or "warning" in low:
                     tag = "warn"
                 self._log(item, tag)
+            # 子进程打印 "[mic]" = 模型/ASR/TTS 都加载完了, 这才算真的跑起来
+            if self._starting and self.session.ready:
+                self._starting = False
+                self._set_status("运行中", "ok")
             # 光有子进程输出才刷是不够的: 启动时那几行(配置路径/Python/托盘就绪)
             # 会一直挂着刷不出来, 日志框看着是空的
             self._flush_log()
@@ -1208,7 +1217,12 @@ class App:
             # 子进程退了(它的 stdout 收到 EOF), 事件文件这时候才没人写了, 可以收掉
             code, exited = self.session.take_exit()
             if exited:
-                self._set_status("空闲", "muted")
+                if self._starting:
+                    # 还没到"运行中"就退了: 启动失败(别装作空闲)
+                    self._starting = False
+                    self._set_status("启动失败", "err")
+                else:
+                    self._set_status("空闲", "muted")
                 self._log(f"—— 进程退出 (code={code}) ——", "dim")
                 self.session.cleanup()
         finally:

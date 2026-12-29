@@ -1439,6 +1439,130 @@ def test_gui_smoke():
             pass
 
 
+class _FakeSession:
+    """假会话: 只测界面状态灯, 不真的起 pipeline.py"""
+
+    def __init__(self):
+        self.running = False
+        self.ready = False
+        self.exited = (None, False)
+
+    def start(self, cfg):
+        return None
+
+    def read_lines(self):
+        return []
+
+    def read_events(self):
+        return []
+
+    def take_exit(self):
+        return self.exited
+
+    def cleanup(self):
+        pass
+
+
+def _gui_with_fake_session(gui, root):
+    """建一个 App, 把预检和会话都打桩(只测界面逻辑, 不碰真模型)。"""
+    app = gui.App(root, config_path=os.path.join(tempfile.mkdtemp(), "config.toml"),
+                  with_tray=False)
+    app.session = _FakeSession()
+    app._orig_run_checks = gui.doc.run_checks
+    app._orig_blocking = gui.doc.blocking
+    gui.doc.run_checks = lambda cfg: []
+    gui.doc.blocking = lambda checks: []
+    return app
+
+
+def _restore_gui_stubs(gui, app):
+    gui.doc.run_checks = app._orig_run_checks
+    gui.doc.blocking = app._orig_blocking
+
+
+def test_gui_start_preparing_state():
+    """点了「开始」到真正跑起来之间(二十几秒), 状态灯要是黄色的「准备中」"""
+    try:
+        import tkinter as tk
+    except ImportError:
+        print("skip  准备中状态: 没装 tkinter")
+        return
+    try:
+        root = tk.Tk()
+    except Exception as e:
+        print(f"skip  准备中状态: 建不了窗口({e})")
+        return
+    try:
+        sys.path.insert(0, os.path.join(ROOT, "vt"))
+        from vt import gui
+        app = _gui_with_fake_session(gui, root)
+        try:
+            app.start()
+        finally:
+            _restore_gui_stubs(gui, app)
+        check("点开始后是「准备中」", app.status_text.cget("text") == "准备中 …",
+              app.status_text.cget("text"))
+        check("准备中是黄色(warn)", app._status_color == "warn", app._status_color)
+        # 子进程还在加载模型: 不能变绿
+        app._pump()
+        check("还没 ready 不能变绿", app.status_text.cget("text") == "准备中 …",
+              app.status_text.cget("text"))
+        # 子进程打印 "[mic]" = 模型都加载完了, 这才算跑起来
+        app.session.ready = True
+        app._pump()
+        check("ready 之后变「运行中」", app.status_text.cget("text") == "运行中",
+              app.status_text.cget("text"))
+        check("运行中是绿色(ok)", app._status_color == "ok", app._status_color)
+    finally:
+        try:
+            root.destroy()
+        except Exception:
+            pass
+
+
+def test_gui_start_failed_state():
+    """启动中就退出了: 状态灯报「启动失败」, 别装作空闲"""
+    try:
+        import tkinter as tk
+    except ImportError:
+        print("skip  启动失败状态: 没装 tkinter")
+        return
+    try:
+        root = tk.Tk()
+    except Exception as e:
+        print(f"skip  启动失败状态: 建不了窗口({e})")
+        return
+    try:
+        sys.path.insert(0, os.path.join(ROOT, "vt"))
+        from vt import gui
+        app = _gui_with_fake_session(gui, root)
+        try:
+            app.start()
+        finally:
+            _restore_gui_stubs(gui, app)
+        app.session.exited = (1, True)     # 子进程直接退了
+        app._pump()
+        check("启动中退出 -> 启动失败", app.status_text.cget("text") == "启动失败",
+              app.status_text.cget("text"))
+        check("启动失败是红色(err)", app._status_color == "err", app._status_color)
+        # 用户主动停的不算失败: 停完是空闲
+        app2 = _gui_with_fake_session(gui, root)
+        try:
+            app2.start()
+        finally:
+            _restore_gui_stubs(gui, app2)
+        app2._starting = False
+        app2.session.exited = (0, True)
+        app2._pump()
+        check("跑完退出 -> 空闲", app2.status_text.cget("text") == "空闲",
+              app2.status_text.cget("text"))
+    finally:
+        try:
+            root.destroy()
+        except Exception:
+            pass
+
+
 def test_gui_alert_controls():
     """提示音的界面控件: 勾选开关、文件路径、间隔秒数"""
     try:
@@ -2619,6 +2743,8 @@ def main():
         test_titlebar_helpers,
         test_gui_theme_switch,
         test_gui_smoke,
+        test_gui_start_preparing_state,
+        test_gui_start_failed_state,
         test_gui_alert_controls,
         test_gui_autosave,
         test_gui_pairs_table,
