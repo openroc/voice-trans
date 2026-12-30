@@ -84,6 +84,13 @@ L0 共享内核   model_paths.py      模型/运行时文件的路径规则(纯 
 空译文又会少一条英文，靠日志行做 FIFO 配对一定会错位。所以核心链路给每句一个
 `id`，界面按 `id` 配。
 
+长句按子句切开（`pipeline.py: split_clauses` / `ClauseSegmenter`，`--max-clause-chars`）
+也是走这条契约：一个 ASR 结果拆成几个子句就各发各的 `zh`/`en`、各占一个 `id`，
+所以界面的配对逻辑不用改。注意**发出来的 `zh` 事件数和 ASR 结果数不一定相等**
+（一句 ASR 可能拆成几条，强制切句时也可能先只发前半截、尾巴并到下一句），界面
+只按 `id` 配对即可，别假设一一对应。只有第一句带 `t_speech_end`（端到端延迟有意义），
+拆出来的后续小句 `t_speech_end`/`speech_s` 为 `None`、`forced` 为 `False`（CSV 里写空）。
+
 `[mic]` 这个约定写在 `vt/session.py: READY_PREFIX`：它决定「停止」时等多久
 （初始化完等 5 秒，没初始化完等 25 秒，因为 `pipeline.py` 得先加载完才会去看停止信号），
 也决定界面状态灯：点「开始」先亮黄灯「准备中 …」，看到 `[mic]` 才换成绿灯「运行中」
