@@ -2,6 +2,49 @@
 
 按时间倒着记。每次改动都配了单测，条目里写了「单测从 N 项加到 M 项」。
 
+## 2026-12-30：LLaDA3.0-Live / Luna-Translator 调研结论（都不接入）
+
+承接上一条 TinyASR 的调研，又看了两个外部项目。结论都是**不接进主链路**，
+但 Luna 的设计思路值得借（子句边界强制切句已在下一条实现）。本次只记结论，
+没动代码，单测仍是 355 项。
+
+- **LLaDA3.0-Live**（`inclusionAI/LLaDA3.0-Live`，Apache-2.0，论文 arXiv 2612.44721）：
+  端到端全双工语音模型，边听边说边生成语音，不是「ASR+MT+TTS」拼的。
+  - 结构：Thinker（7.9B MoE，激活约 1.3B，bf16）+ Talker（28 层，输出 16 码本
+    离散语音 token，24kHz / 12.5fps）+ 16 码本 VQ codec。权重 Thinker 17.08GB +
+    Talker 4.97GB，HF 上没有量化版。输入按 400ms 一块切成 5 个 embedding，
+    走固定对话模板（`chatml_duplex_imend_400ms5_strict_v2`）。
+  - 官方指标看着很好：轮次延迟 0.73s、打断响应 0.60s、打断后恢复 0.99s、
+    Talker 首帧约 10ms，H20-3e 上 8 并发最差 RTF 0.577。
+  - 不接的原因（本机约束，不是模型不好）：
+    ① 显存：光权重就约 22GB，本机 GTX 1080 只有 8GB，差太远；
+    ② 精度：bf16 训练/bf16 推理，GTX 1080 是 Pascal（sm_61），硬件不支持 bf16；
+    ③ 运行时只支持 Linux（依赖 Linux 专有组件/后端），本机是 Windows；
+    ④ 依赖和现有 Python 栈冲突，得另起一套环境；
+    ⑤ 它是**对话/agent 模型**，本职是「听懂并回答」，不是「只翻译不回答」——
+       拿来做翻译有答非所问的风险，提示词也未必压得住。
+- **Luna-Translator**（`VUILabsAI/Luna-Translator`，Apache-2.0 带 NOTICE，
+  约 8.6k star，v0.3.4）：云 API 同传工具，Go 写的 relay + React Web 前端 +
+  Swift/Kotlin 客户端，**零 Python**。
+  - 不引入代码的原因：provider 只有 `aliyun` / `gemini` / `lunapublic` /
+    `openai` / `qwenasr`（全是云端，**没有 local**）；本地链路只有 issue
+    （#46 未实现、#144 只是 RFC 讨论）；Windows 桌面客户端也只是 open issue（#56）。
+    它的 Go 栈、事件模型跟我们的 Python 单进程链路不匹配。
+  - 可借鉴的三点（按价值排序）：
+    ① **子句边界强制切句 + 尾部裁剪**：一段开太久（`MAX_SEGMENT_SECONDS` 默认 45s，
+       最小 10s，0 关闭）就在最近的子句边界强制提交；等 provider 真把整句 finalize
+       交回来时，把已提交的前缀裁掉，只留没提交的尾巴接着翻（`segment_cap.go`）。
+       → 已按我们的架构等价实现，见下一条。
+    ② **字幕前缀提交防抖**：连续 N 次识别结果前缀一致才把这段前缀定稿
+       （`caption_stabilizer.go`，ConfirmCount 默认 2）。我们 ASR 是整句出结果、
+       不流式改字，暂用不上，留作以后上流式 partial 时的参考。
+    ③ **统一评测协议与公开基准**：FLEURS 15 方向 xCOMET 0.8699 / MetricX-24 2.75 /
+       LAAL 1.61s；RealSI 中→英 MetricX-24 2.94 / LAAL 2.07s；ACL 术语测试
+       带 glossary 92.8%、不带 85.9%。以后做翻译质量/延迟基线时可以照这套口径。
+  - 顺带一个有用信息：它文档 `docs/local-offline-stacks.md` 里的离线 Track A 跟
+    我们现在的栈基本一致，并且把 **Kokoro-82M** 列为首选 TTS、Piper 作兜底——
+    Kokoro 可以记一笔，以后想换更好听的英文声音时优先看它。
+
 ## 2026-12-29：启动时状态灯先黄后绿
 
 - 点「开始」时状态灯立刻变绿显示"运行中"，但模型/ASR/TTS 加载要二十几秒，
