@@ -47,6 +47,7 @@ uv pip install -r requirements.txt
 | `kill_crispasr.ps1` | 清理残留的 crispasr 进程（每个约占 1.4GB 显存） |
 | `build_tinyasr.ps1` | 编译 tinyasr 的 Windows DLL（Rust，实验用，见下） |
 | `tinyasr_probe.py` | tinyasr 本机探针：下模型 + 识别 wav/麦克风，打文本、收句延时、RTF |
+| `clause_probe.py` | 子句切句探针：文本/wav 跑 `split_clauses`/`ClauseSegmenter`，看切分、强制切句尾巴续接和整句翻/切子句翻对比（纯验证，不接主链路） |
 
 `tools/crispasr/`（预编译二进制）和 `tools/crispasr-src/`（源码，1.1GB）是独立仓库，
 **不入库**。
