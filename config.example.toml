@@ -10,7 +10,8 @@
 backend = "firered"          # sherpa | firered
 endpoint_silence = 1.2       # 判句停顿秒数(两个后端都生效)
 endpoint_rule1 = 2.4          # 仅 sherpa: 端点规则 rule1 的保护性地板
-max_utt_secs = 8.0           # firered server: 连续说话超过该秒数强制切句; 留空=不切
+max_utt_secs = 8.0           # 连续说话超过该秒数强制切句; 留空=不切
+max_clause_chars = 60        # 一句话超过该字符数就按标点边界切成小句, 一句一个翻译/合成任务; 0=不切
 vad_threshold = 0.5           # firered server: Silero VAD 阈值
 mic_gate_rms = 0.0           # 输入能量门; 底噪大可试 0.005~0.015
 threads = 8

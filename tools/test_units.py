@@ -366,14 +366,16 @@ def test_make_asr_passes_rule1():
     captured = {}
 
     class FakeStreamingAsr:
-        def __init__(self, num_threads=4, silence=0.8, rule1=2.4):
+        def __init__(self, num_threads=4, silence=0.8, rule1=2.4, max_utt_secs=None):
             captured["silence"] = silence
             captured["rule1"] = rule1
+            captured["max_utt_secs"] = max_utt_secs
 
     class Args:
         asr_backend = "sherpa"
         endpoint_silence = 1.2
         endpoint_rule1 = 0.8
+        max_utt_secs = 9.0
 
     orig = pipeline.StreamingAsr
     pipeline.StreamingAsr = FakeStreamingAsr
@@ -384,6 +386,96 @@ def test_make_asr_passes_rule1():
     check("make_asr 把 endpoint_rule1 传给 StreamingAsr",
           captured.get("rule1") == 0.8 and captured.get("silence") == 1.2,
           str(captured))
+    check("make_asr 把 max_utt_secs 传给 StreamingAsr",
+          captured.get("max_utt_secs") == 9.0, str(captured))
+
+
+def test_split_clauses():
+    """长句按标点边界切小句: 不丢字、不重字、优先按标点切"""
+    sp = pipeline.split_clauses
+
+    check("短句不切", sp("你好。", 60) == ["你好。"])
+    check("关闭切句时原样返回", sp("你好。今天天气不错。", 0) == ["你好。今天天气不错。"])
+    check("空文本切出空列表", sp("   ", 60) == [])
+    check("按句末标点切开(几句话攒到上限为止)",
+          sp("第一句。第二句。第三句。", 8) == ["第一句。第二句。", "第三句。"],
+          str(sp("第一句。第二句。第三句。", 8)))
+    check("一句太长时按字数硬切",
+          len(sp("这一句特别特别长长长长长长长长长长。", 10)) > 1,
+          str(sp("这一句特别特别长长长长长长长长长长。", 10)))
+    check("没超上限就不切",
+          sp("第一句。第二句。第三句。", 20) == ["第一句。第二句。第三句。"],
+          str(sp("第一句。第二句。第三句。", 20)))
+
+    # 不丢字不重字: 去掉空白后拼回去必须和原文一样
+    for text, limit in [("第一句。第二句。第三句。", 8),
+                        ("很长的一句话没有标点只能硬切", 6),
+                        ("Hello world. How are you?", 10),
+                        ("甲，乙，丙。", 4),
+                        ("第一句很长很长很长很长很长很长很长。第二句。", 12)]:
+        got = "".join(sp(text, limit)).replace(" ", "")
+        want = text.replace(" ", "")
+        check(f"切句不丢字不重字(上限{limit})", got == want, f"{got!r} != {want!r}")
+
+    # 没标点的时候按字数硬切, 但别把英文单词切开
+    check("硬切时不把英文单词切开",
+          " ".join(sp("alpha beta gamma delta", 12)) == "alpha beta gamma delta",
+          str(sp("alpha beta gamma delta", 12)))
+
+    # 英文半角句号也要断句, 但小数点不能断
+    check("英文半角句号断句",
+          sp("Price is 3.14. Now it is ready.", 16) == ["Price is 3.14.", "Now it is ready."],
+          str(sp("Price is 3.14. Now it is ready.", 16)))
+    check("小数点不当句号断",
+          pipeline._split_keep("3.14. Yes.", ".") == ["3.14.", " Yes."],
+          str(pipeline._split_keep("3.14. Yes.", ".")))
+    # 子句标点切开的小段也要攒到上限, 不然一个逗号就发一个任务太碎
+    check("子句标点切开后也攒到上限",
+          sp("一一一一一，二二二二二，三三三三三，四四四四四。", 16)
+          == ["一一一一一，二二二二二，", "三三三三三，四四四四四。"],
+          str(sp("一一一一一，二二二二二，三三三三三，四四四四四。", 16)))
+
+
+def test_clause_segmenter():
+    """强制切句在最后一个子句边界切开: 前面立刻发, 末尾半截尾巴接到下一句"""
+    seg = pipeline.ClauseSegmenter(max_chars=60)
+
+    out = seg.feed("今天天气不错。", forced=False, now=0.0)
+    check("普通句子原样发出", out == ["今天天气不错。"], str(out))
+
+    seg = pipeline.ClauseSegmenter(max_chars=60)
+    out = seg.feed("我们今天要讨论三个问题，第一个是", forced=True, now=0.0)
+    check("强制切句时前面完整子句立刻发、只留末尾半截",
+          out == ["我们今天要讨论三个问题，"], str(out))
+    out = seg.feed("预算问题，第二个是人力问题。", forced=False, now=1.0)
+    check("尾巴接到下一句开头",
+          out == ["第一个是预算问题，第二个是人力问题。"], str(out))
+
+    # firered 实测行为: 就算按时间硬切在半截, 也常在末尾补句号/问号
+    seg = pipeline.ClauseSegmenter(max_chars=60)
+    out = seg.feed("首先采集麦克风音频，然后送入语音.", forced=True, now=0.0)
+    check("末尾被 ASR 补了句号也照样留尾巴",
+          out == ["首先采集麦克风音频，"], str(out))
+    out = seg.feed("识别模型得到中文文本。", forced=False, now=1.0)
+    check("补上标点后的尾巴接到下一句能接回原词",
+          out == ["然后送入语音识别模型得到中文文本。"], str(out))
+
+    # 正好停在子句边界上(末尾就是逗号/句号)没什么可留的, 全发
+    seg = pipeline.ClauseSegmenter(max_chars=60)
+    check("正好停在标点上时不硬留尾巴",
+          seg.feed("我们今天先讨论到这里，", forced=True, now=0.0)
+          == ["我们今天先讨论到这里，"], str(seg.feed("", forced=True, now=1.0)))
+
+    seg = pipeline.ClauseSegmenter(max_chars=60)
+    out = seg.feed("这是一句没有标点的话", forced=True, now=0.0)
+    check("没有标点时不留尾巴(不然整句一直憋着)",
+          out == ["这是一句没有标点的话"], str(out))
+
+    seg = pipeline.ClauseSegmenter(max_chars=60, carry_ttl=5.0)
+    seg.feed("我们今天要讨论三个问题，第一个是", forced=True, now=0.0)
+    out = seg.feed("换成新话题了。", forced=False, now=100.0)
+    check("尾巴过期后不拼到新话题上",
+          out == ["第一个是", "换成新话题了。"], str(out))
 
 
 def test_config_roundtrip():
@@ -422,6 +514,8 @@ def test_args_to_cli():
           "--asr-backend" in argv and "firered" in argv and "--firered-mode" in argv,
           str(argv))
     check("ASR=firered 时也传 endpoint 参数", "--endpoint-silence" in argv, str(argv))
+    check("ASR 参数都传下去(切句上限等)",
+          "--max-clause-chars" in argv and "--max-utt-secs" not in argv, str(argv))
 
 
 def test_args_to_cli_backend_override():
@@ -1738,6 +1832,7 @@ def test_config_defaults_match_poc():
         ("asr.endpoint_silence", d["asr"]["endpoint_silence"], ns.endpoint_silence),
         ("asr.endpoint_rule1", d["asr"]["endpoint_rule1"], ns.endpoint_rule1),
         ("asr.max_utt_secs", d["asr"]["max_utt_secs"], ns.max_utt_secs),
+        ("asr.max_clause_chars", d["asr"]["max_clause_chars"], ns.max_clause_chars),
         ("asr.vad_threshold", d["asr"]["vad_threshold"], ns.vad_threshold),
         ("asr.mic_gate_rms", d["asr"]["mic_gate_rms"], ns.mic_gate_rms),
         ("asr.threads", d["asr"]["threads"], ns.threads),
@@ -2694,6 +2789,8 @@ def main():
         test_open_log_appends_and_survives_locked_file,
         test_sherpa_endpoint_rules,
         test_make_asr_passes_rule1,
+        test_split_clauses,
+        test_clause_segmenter,
         test_config_roundtrip,
         test_output_sink_reuses_one_stream,
         test_synth_with_sink_keeps_stream_open,

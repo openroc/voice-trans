@@ -153,8 +153,11 @@ def _sherpa_endpoint_rules(silence, rule1_floor=2.4):
 
 
 class StreamingAsr:
-    def __init__(self, num_threads=4, silence=0.8, rule1=2.4):
+    def __init__(self, num_threads=4, silence=0.8, rule1=2.4, max_utt_secs=None):
         rule1_s, rule2_s = _sherpa_endpoint_rules(silence, rule1)
+        # rule3: 一句话的时长上限(秒)。超过就当检测到了端点, 强制收句。
+        # 不配置时给 300(基本等于不限制), 和以前的行为一样。
+        rule3 = float(max_utt_secs) if max_utt_secs else 300.0
         self.rec = sherpa_onnx.OnlineRecognizer.from_paraformer(
             tokens=os.path.join(ASR_DIR, "tokens.txt"),
             encoder=os.path.join(ASR_DIR, "encoder.int8.onnx"),
@@ -165,7 +168,7 @@ class StreamingAsr:
             enable_endpoint_detection=True,
             rule1_min_trailing_silence=rule1_s,
             rule2_min_trailing_silence=rule2_s,
-            rule3_min_utterance_length=300.0,
+            rule3_min_utterance_length=rule3,
             decoding_method="greedy_search",
         )
         self.stream = self.rec.create_stream()
@@ -783,6 +786,7 @@ def make_asr(args, silence=None):
     return StreamingAsr(
         silence=silence if silence is not None else args.endpoint_silence,
         rule1=getattr(args, "endpoint_rule1", 2.4),
+        max_utt_secs=getattr(args, "max_utt_secs", None),
     )
 
 
@@ -1214,6 +1218,184 @@ def split_text(text, max_chars=80):
         if p:
             out.append(p)
     return out
+
+
+# ------------------------------------------------------ 子句切句(长句拆成短句)
+# 句末标点: 在这些符号后面断句(firered 的英文句号用的是半角 '.')
+_CLAUSE_TERMINAL = "。！？!?…；;."
+# 子句标点: 句末切不动时退而求其次
+_CLAUSE_SOFT = "，,、：:～~"
+
+
+def _split_keep(text, marks):
+    """按 marks 里的标点断句, 标点跟着前一段走(不丢标点).
+
+    '.' 后面紧跟数字是小数点(3.14), 不能当句号断。
+    """
+    out = []
+    buf = ""
+    n = len(text)
+    for i, ch in enumerate(text):
+        buf += ch
+        if ch not in marks:
+            continue
+        if ch == "." and i + 1 < n and text[i + 1].isdigit():
+            continue
+        out.append(buf)
+        buf = ""
+    if buf:
+        out.append(buf)
+    return out
+
+
+def _hard_split(text, max_chars):
+    """没标点可切时按字数硬切, 尽量别把英文单词切开."""
+    out = []
+    rest = text
+    while len(rest) > max_chars:
+        cut = max_chars
+        sp = rest.rfind(" ", 1, max_chars)
+        if sp > 0:
+            cut = sp + 1
+        piece = rest[:cut].strip()
+        if piece:
+            out.append(piece)
+        rest = rest[cut:].strip()
+    if rest:
+        out.append(rest)
+    return out
+
+
+def _pack(pieces, max_chars):
+    """把若干小片段按顺序攒成不超过 max_chars 的组(单段超上限的自成一组)."""
+    groups = []
+    buf = ""
+    for p in pieces:
+        p = p.strip()
+        if not p:
+            continue
+        # 英文句子之间补一个空格, 中文不用
+        sep = " " if (buf and buf[-1].isascii() and p[0].isascii()) else ""
+        if buf and len(buf) + len(sep) + len(p) > max_chars:
+            groups.append(buf)
+            buf = p
+        else:
+            buf += sep + p
+    if buf:
+        groups.append(buf)
+    return groups
+
+
+def split_clauses(text, max_chars=0):
+    """把一段长文本按标点边界切成若干子句.
+
+    切法(优先级从高到低):
+      1. 句末标点(。！？；.)切句;
+      2. 几句话攒成一组, 一组不超过 max_chars;
+      3. 一组还是太长, 先试子句标点(，、：)同样攒到上限, 都没有才按字数硬切。
+
+    max_chars <= 0 表示不切。切完的片段按顺序拼回去 == 原文本(只差空白),
+    不丢字也不重字。
+
+    为什么切: MT 是逐句模型(opus-mt 就是句子级训练的), 一大段没标点的中文
+    喂进去翻译质量会塌, llama 后端还会被 max_tokens 截断。切成小句之后
+    每句单独翻译/合成, 第一句的音频也能早很多出来。
+    """
+    t = str(text).strip()
+    if not t:
+        return []
+    if max_chars <= 0 or len(t) <= max_chars:
+        return [t]
+
+    out = []
+    for g in _pack(_split_keep(t, _CLAUSE_TERMINAL), max_chars):
+        if len(g) <= max_chars:
+            out.append(g)
+            continue
+        subs = _pack(_split_keep(g, _CLAUSE_SOFT), max_chars)
+        if len(subs) == 1 and subs[0] == g:
+            # 子句标点也没切开(比如整段就没标点), 只能硬切
+            out.extend(_hard_split(g, max_chars))
+            continue
+        for s in subs:
+            if len(s) <= max_chars:
+                out.append(s)
+            else:
+                out.extend(_hard_split(s, max_chars))
+    return [p for p in out if p]
+
+
+def _split_tail(text):
+    """强制切句时把文字拆成 (先发出去的完整子句, 没说完的尾巴); 拆不动就 (原文, '').
+
+    注意两点(都是实测踩出来的):
+    - 「子句边界」包括逗号(，、：), 不只句号 —— 逗号后面就是另一个子句;
+    - ASR(firered)就算被按时间硬切在半截, 也常在末尾补一个句号/问号。所以找边界前
+      先把末尾的句末标点摘掉再判断, 否则会以为「最后由.」是句完整话而不留尾巴。
+    """
+    core = str(text).rstrip(_CLAUSE_TERMINAL).rstrip()
+    marks = _CLAUSE_TERMINAL + _CLAUSE_SOFT
+    idx = -1
+    n = len(core)
+    for i, ch in enumerate(core):
+        if ch in marks:
+            if ch == "." and i + 1 < n and core[i + 1].isdigit():
+                continue      # 小数点
+            idx = i
+    if idx < 0:
+        return str(text), ""
+    head, tail = core[:idx + 1], core[idx + 1:].strip()
+    if not tail:
+        # 原文末尾本来就停在标点上(或只多一个句末标点): 没什么好留的, 全发
+        return str(text), ""
+    return head, tail
+
+
+class ClauseSegmenter:
+    """把 ASR 出来的一整句按子句边界切开, 并接住"强制切句"留下的半截尾巴。
+
+    对应 Luna-Translator 的 segment_cap: 那边 provider 是流式吐文本的, 一段开太久
+    就按最近的子句边界强行提交, provider 之后把整句补上来时把已提交的前缀裁掉,
+    只留没提交的尾巴。我们这边 ASR 是整句给出的, 没有"之后再交一次", 所以
+    等价做法是: 强制切句(按时间硬切)时, 在最后一个子句边界(逗号/句号)处切开,
+    前面的完整子句立刻发出去, 最后一个子句边界之后那半截留作尾巴, 接到下一句
+    开头再一起翻译 —— 不丢字也不重复, 而且前面几句不用陪尾巴一起等。
+
+    整段一个标点都没有时不留尾巴: 找不到子句边界, 留了等于把整句一直憋着不说
+    (sherpa 中文没标点, 就走这条, 原样发出)。
+    """
+
+    def __init__(self, max_chars=0, carry_ttl=30.0):
+        self.max_chars = int(max_chars or 0)
+        self.carry_ttl = float(carry_ttl)
+        self._carry = ""
+        self._carry_at = 0.0
+
+    def feed(self, text, forced=False, now=None):
+        """吃进一句 ASR 结果, 返回这次可以发出去的子句(尾巴会留到下一句)."""
+        now = time.perf_counter() if now is None else float(now)
+        text = str(text or "").strip()
+        if not text:
+            return []
+        out = []
+        if self._carry:
+            carry = self._carry
+            self._carry = ""
+            if now - self._carry_at > self.carry_ttl:
+                # 尾巴放太久了(用户早换了话题): 别硬拼, 单独发出去
+                out.append(carry)
+            else:
+                # 硬切把词切断了, 直接接上(不补空格: 补了会把 MON|DAY 接成 MON DAY)
+                text = carry + text
+        if forced:
+            head, tail = _split_tail(text)
+            if tail:
+                self._carry = tail
+                self._carry_at = now
+                out.extend(split_clauses(head, self.max_chars))
+                return out
+        out.extend(split_clauses(text, self.max_chars))
+        return out
 
 
 def load_wav_mono(path):
@@ -1695,8 +1877,10 @@ def run_file(args):
             print("空转写, 退出")
             return
 
+        # 长句按子句边界切成小句, 一句一句翻译(MT 是逐句模型)
+        clauses = split_clauses(zh, getattr(args, "max_clause_chars", 0))
         t0 = time.perf_counter()
-        en = tr.translate(zh)
+        en = " ".join(x for x in (tr.translate(c) for c in clauses) if x)
         t_mt = time.perf_counter() - t0
         print(f"[MT  ] {en!r}   ({t_mt * 1000:.0f}ms)")
 
@@ -1787,6 +1971,8 @@ def run_live(args):
 
         audio_q = queue.Queue(maxsize=AUDIO_QUEUE_MAX)
         jobs = JobQueue()
+        # 长句按子句边界切成小句, 一句一个任务(各自翻译/合成)
+        segmenter = ClauseSegmenter(getattr(args, "max_clause_chars", 0))
         playing = threading.Event()
         rec = LatencyRecorder(getattr(args, "latency_csv", None))
         # 界面用的结构化事件通道(可选): 每句一个 id, 中文和英文按 id 配对
@@ -2023,17 +2209,27 @@ def run_live(args):
                         meta["t_endpoint"] = meta.get("t_endpoint", t_end)
                         if not meta.get("t_speech_end"):
                             meta["t_speech_end"] = t_voice_end
-                        # 这句的编号: 跟着 meta 走队列(补播时还是同一个 id),
-                        # 界面靠它把中文和英文对上
-                        seq += 1
-                        meta["_id"] = seq
+                        # 长句按子句边界切成几句, 一句一个任务;
+                        # 强制切句留下的半截尾巴留到下一句再发(见 ClauseSegmenter)
+                        clauses = segmenter.feed(zh, forced=bool(meta.get("forced")),
+                                                 now=t_end)
                         forced_tag = " [强制切句]" if meta.get("forced") else ""
-                        print()
-                        print(f"  中: {zh}{forced_tag}")
-                        emit_event({"t": "zh", "id": seq, "zh": zh})
+                        for i, part in enumerate(clauses):
+                            # 每句一个编号: 界面靠它把中文和英文对上
+                            seq += 1
+                            meta["_id"] = seq
+                            if i:
+                                # 拆出来的后面几小句: 端到端延迟没意义(不是语音刚停就出的),
+                                # 也不重复标"强制切句", 语音时长只记在第一小句上
+                                meta["t_speech_end"] = None
+                                meta["forced"] = False
+                                meta["speech_s"] = None
+                            print()
+                            print(f"  中: {part}{forced_tag if i == 0 else ''}")
+                            emit_event({"t": "zh", "id": seq, "zh": part})
+                            jobs.put(part, dict(meta))
                         t_speech_start = None
                         t_voice_end = None
-                        jobs.put(zh, meta)
             except KeyboardInterrupt:
                 pass
             finally:
@@ -2178,7 +2374,10 @@ def build_parser():
                          "rule1 只在还没解出任何内容时用, 是保护性下限: "
                          "调小到 <= --endpoint-silence 会让'长静音后刚开口'的第一句在说话中途被切掉")
     ap.add_argument("--max-utt-secs", type=float, default=None,
-                    help="firered server: 连续说话超过该秒数强制切句(如 8/12), 不配置则只在静音处切句")
+                    help="连续说话超过该秒数强制切句(如 8/12), 不配置则只在静音处切句. "
+                         "firered server 按音频时长切, sherpa 用端点规则 rule3")
+    ap.add_argument("--max-clause-chars", type=int, default=60,
+                    help="一句话超过该字符数就按标点边界切成小句, 一句一个翻译/合成任务(0=不切)")
     ap.add_argument("--vad-threshold", type=float, default=0.5,
                     help="firered server: Silero VAD 语音阈值(默认0.5, 环境噪声大可调0.6~0.8)")
     ap.add_argument("--mic-gate-rms", type=float, default=0.0,

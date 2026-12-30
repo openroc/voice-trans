@@ -25,6 +25,7 @@ DEFAULTS = {
         "endpoint_silence": 1.0,
         "endpoint_rule1": 2.4,
         "max_utt_secs": None,
+        "max_clause_chars": 60,
         "vad_threshold": 0.5,
         "mic_gate_rms": 0.0,
         "threads": 8,
@@ -310,6 +311,7 @@ def build_args(cfg, overrides=None):
         endpoint_silence=float(a["endpoint_silence"]),
         endpoint_rule1=float(a["endpoint_rule1"]),
         max_utt_secs=_opt_float(a["max_utt_secs"]),
+        max_clause_chars=int(a.get("max_clause_chars", 60) or 0),
         vad_threshold=float(a["vad_threshold"]),
         mic_gate_rms=float(a["mic_gate_rms"]),
         mt_backend=m["backend"],
@@ -359,6 +361,7 @@ def args_to_cli(ns):
     argv += ["--endpoint-rule1", str(ns.endpoint_rule1)]
     if ns.max_utt_secs is not None:
         argv += ["--max-utt-secs", str(ns.max_utt_secs)]
+    argv += ["--max-clause-chars", str(ns.max_clause_chars)]
     argv += ["--vad-threshold", str(ns.vad_threshold)]
     argv += ["--mic-gate-rms", str(ns.mic_gate_rms)]
     argv += ["--mt-backend", ns.mt_backend]
