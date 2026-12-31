@@ -56,6 +56,8 @@ DEFAULTS = {
         "out_device": None,
         "barge_in": False,
         "barge_rms": 0.012,
+        # 抢话判定: silero(本地 Silero VAD) / rms(旧的能量阈值)
+        "vad_backend": "silero",
         # 播英文语音之前的提示音: alert_enabled 关掉就完全不影响现有行为
         "alert_enabled": False,
         "alert_wav": os.path.join("vt", "assets", "alert.wav"),
@@ -112,6 +114,7 @@ _ENUMS = {
     ("mt", "backend"): ("opus", "llama"),
     ("mt", "mode"): ("completion", "chat"),
     ("ui", "theme"): ("light", "dark", "system"),
+    ("audio", "vad_backend"): ("silero", "rms"),
 }
 
 _BAD = object()
@@ -308,6 +311,7 @@ def build_args(cfg, overrides=None):
         out_device=au["out_device"],
         barge_in=bool(au["barge_in"]),
         barge_rms=float(au["barge_rms"]),
+        vad_backend=au.get("vad_backend", "silero"),
         alert_wav=(resolve_path(au["alert_wav"]) if au.get("alert_enabled") else None),
         alert_delay=float(au.get("alert_delay") or 0.0),
         endpoint_silence=float(a["endpoint_silence"]),
@@ -357,6 +361,7 @@ def args_to_cli(ns):
     if ns.barge_in:
         argv += ["--barge-in"]
     argv += ["--barge-rms", str(ns.barge_rms)]
+    argv += ["--vad-backend", getattr(ns, "vad_backend", "silero")]
     if ns.alert_wav:
         argv += ["--alert-wav", str(ns.alert_wav)]
         argv += ["--alert-delay", str(ns.alert_delay)]

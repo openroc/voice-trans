@@ -315,6 +315,36 @@ def test_tts_model_kind_and_voice_count():
           model_paths.tts_model_kind(os.path.join(root, "nope")) == "vits")
 
 
+def test_voice_activity_rms_backend():
+    """L6: RMS 判定: 连续 3 块超阈值才算有人声, 中间掉一块就清零"""
+    va = pipeline.VoiceActivity(backend="rms", rms_threshold=0.01)
+    check("RMS: 没声音时不算有人声", va.speaking(0.001) is False)
+    check("RMS: 第 1 块还没到 3 块", va.speaking(0.05) is False)
+    check("RMS: 第 2 块还没到 3 块", va.speaking(0.05) is False)
+    check("RMS: 第 3 块才判定有人声", va.speaking(0.05) is True)
+    va.reset()
+    check("RMS: reset 后从头数", va.speaking(0.05) is False)
+    va.speaking(0.05)
+    va.speaking(0.05)
+    check("RMS: 中间静音会把计数清零", va.speaking(0.001) is False)
+    check("RMS: 没有 VAD 时 is_speech 恒为 False", va.is_speech() is False)
+
+
+def test_voice_activity_silero_missing_model():
+    """L6: Silero 模型不在时要报错, 上层才能退回 RMS(不能静默用错模型)"""
+    old = pipeline.MODELS
+    pipeline.MODELS = tempfile.mkdtemp()
+    try:
+        raised = False
+        try:
+            pipeline.VoiceActivity(backend="silero")
+        except FileNotFoundError:
+            raised = True
+        check("Silero 模型缺失时报错", raised)
+    finally:
+        pipeline.MODELS = old
+
+
 def test_port_in_use():
     """L4: 要能区分"端口被抢"和"模型坏了", 前者才值得换端口重试"""
     import socket
@@ -546,6 +576,8 @@ def test_args_to_cli():
     cfg["tts"]["voice_id"] = 2
     argv = vc.args_to_cli(vc.build_args(cfg))
     check("音色号传下去", argv[argv.index("--tts-voice") + 1] == "2", str(argv))
+    check("抢话判定方式传下去",
+          argv[argv.index("--vad-backend") + 1] == "silero", str(argv))
 
 
 def test_args_to_cli_backend_override():
@@ -2816,6 +2848,8 @@ def main():
         test_resample_continuity,
         test_find_tts_onnx_picks_matching_name,
         test_tts_model_kind_and_voice_count,
+        test_voice_activity_rms_backend,
+        test_voice_activity_silero_missing_model,
         test_port_in_use,
         test_open_log_appends_and_survives_locked_file,
         test_sherpa_endpoint_rules,

@@ -41,7 +41,8 @@ voice_id = 0                    # 音色号: Piper 只有一个(0); 换成 Kokor
 mic = 60                     # 输入设备编号; 留空 = 系统默认
 out_device = 56              # 输出设备编号(虚拟麦克风用 CABLE Input)
 barge_in = false             # 允许抢话打断(必须戴耳机)
-barge_rms = 0.012
+barge_rms = 0.012            # 抢话能量阈值(仅 vad_backend = "rms" 时用)
+vad_backend = "silero"       # 抢话判定: silero(本地 Silero VAD, 默认) / rms(旧的能量阈值)
 alert_enabled = false        # 播英文语音之前先放提示音
 alert_wav = "vt\\assets\\alert.wav"   # 提示音 wav 路径(相对路径按仓库根目录解析)
 alert_delay = 1.0            # 提示音放到英文语音之间的间隔秒数
