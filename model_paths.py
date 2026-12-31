@@ -17,6 +17,7 @@ ASR_DIR = os.path.join(MODELS, "asr")
 MT_DIR = os.path.join(MODELS, "mt")
 DEFAULT_TTS_DIR = os.path.join(MODELS, "tts", "vits-piper-en_US-lessac-medium")
 VAD_MODEL = os.path.join(MODELS, "vad", "silero_vad.onnx")
+PUNCT_DIR = os.path.join(MODELS, "punct")
 
 SHERPA_FILES = ("tokens.txt", "encoder.int8.onnx", "decoder.int8.onnx")
 
@@ -97,6 +98,23 @@ def find_tts_onnx(model_dir):
 
     files.sort(key=score)
     return os.path.join(model_dir, files[0])
+
+
+def find_punct_model():
+    """找标点恢复模型(给 sherpa 的无标点输出补标点); 找不到返回 None。
+
+    目录约定: models/punct/<模型目录>/model*.onnx。int8 版优先(小 4 倍)。
+    """
+    if not os.path.isdir(PUNCT_DIR):
+        return None
+    for name in sorted(os.listdir(PUNCT_DIR)):
+        d = os.path.join(PUNCT_DIR, name)
+        if not os.path.isdir(d):
+            continue
+        for f in sorted(os.listdir(d)):
+            if f.startswith("model") and f.endswith(".onnx"):
+                return os.path.join(d, f)
+    return None
 
 
 def wav_duration(path):

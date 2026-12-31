@@ -76,6 +76,22 @@ foreach ($j in $jobs) {
 "models/vad (Silero VAD, firered 后端切句用)"
 Get-Remote "$HF/csukuangfj/vad/resolve/main/silero_vad.onnx" "$root\models\vad\silero_vad.onnx"
 
+# -------------------------------------------------------------- models/punct
+# 标点恢复模型(sherpa 的中文输出没标点; 挂上它才能按标点边界切子句)
+"models/punct (标点恢复, sherpa 后端用)"
+$punctUrl = 'https://github.com/k2-fsa/sherpa-onnx/releases/download/punctuation-models/sherpa-onnx-punct-ct-transformer-zh-en-vocab272727-2024-04-12-int8.tar.bz2'
+$punctDir = "$root\models\punct\sherpa-onnx-punct-ct-transformer-zh-en-vocab272727-2024-04-12-int8"
+if ((-not $Force) -and (Test-Path "$punctDir\model.int8.onnx")) {
+  "  skip  $punctDir"
+} else {
+  $tmp = "$root\models\punct\_punct.tar.bz2"
+  Get-Remote $punctUrl $tmp
+  # tar.bz2 交给 python 解(Windows 自带 tar 的 bzip2 路径不稳, 会报 Invalid argument)
+  & $py -c "import sys, tarfile; tarfile.open(sys.argv[1], 'r:bz2').extractall(sys.argv[2], filter='data')" $tmp "$root\models\punct"
+  if ($LASTEXITCODE -ne 0) { throw "标点模型解压失败" }
+  Remove-Item $tmp -Force
+}
+
 if (-not $Gpu) {
   ""
   "CPU 路线齐了。接着跑: .venv\Scripts\python.exe -m vt doctor"

@@ -66,6 +66,10 @@ def check_asr_files(cfg):
         if missing:
             return Check(ERROR, "sherpa 模型", "缺: " + ", ".join(missing),
                         "放到 models/asr/ 下, 或跑 .\\tools\\fetch_models.ps1")
+        # 标点模型是可选的: 缺了只是输出没标点(子句切分只能硬切), 所以只警告
+        if a.get("punctuation", True) and model_paths.find_punct_model() is None:
+            return Check(WARN, "标点模型", "没找到(sherpa 的输出会没有标点)",
+                         "跑 .\\tools\\fetch_models.ps1, 或把 asr.punctuation 设成 false")
         return Check(OK, "sherpa 模型", "tokens/encoder/decoder 都在")
 
     # firered

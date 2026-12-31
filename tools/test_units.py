@@ -345,6 +345,54 @@ def test_voice_activity_silero_missing_model():
         pipeline.MODELS = old
 
 
+def test_restore_punctuation():
+    """L6: 标点恢复: 有模型就用, 没模型/出错了就用原文(不能把整句话丢掉)"""
+    class FakeRestorer:
+        def __init__(self, out=None, boom=False):
+            self.out = out
+            self.boom = boom
+
+        def add(self, text):
+            if self.boom:
+                raise RuntimeError("boom")
+            return self.out
+
+    text = "今天我们讨论三个问题第一个是预算问题"
+    check("标点: 有模型时用模型的输出",
+          pipeline.restore_punctuation(text, FakeRestorer("今天我们讨论三个问题。")) == "今天我们讨论三个问题。")
+    check("标点: 没有模型时保持原文",
+          pipeline.restore_punctuation(text, None) == text)
+    check("标点: 空文本原样返回",
+          pipeline.restore_punctuation("", FakeRestorer("x")) == "")
+    check("标点: 模型出错时退回原文",
+          pipeline.restore_punctuation(text, FakeRestorer(boom=True)) == text)
+    check("标点: 模型返回空时退回原文",
+          pipeline.restore_punctuation(text, FakeRestorer("")) == text)
+
+
+def test_find_punct_model():
+    """L6: 标点模型按 models/punct/*/model*.onnx 找; 没有就返回 None"""
+    root = tempfile.mkdtemp()
+    old = model_paths.PUNCT_DIR
+    model_paths.PUNCT_DIR = os.path.join(root, "punct")
+    try:
+        check("标点: 没有目录时返回 None", model_paths.find_punct_model() is None)
+        os.makedirs(model_paths.PUNCT_DIR)
+        check("标点: 空目录时返回 None", model_paths.find_punct_model() is None)
+        d = os.path.join(model_paths.PUNCT_DIR, "sherpa-onnx-punct-ct-transformer")
+        os.makedirs(d)
+        open(os.path.join(d, "model.int8.onnx"), "wb").close()
+        found = model_paths.find_punct_model()
+        check("标点: 能找到 model*.onnx",
+              found is not None and found.endswith("model.int8.onnx"), str(found))
+        # 目录里的其它文件不能被当成模型
+        open(os.path.join(d, "tokens.json"), "wb").close()
+        check("标点: 仍然只认 onnx",
+              os.path.basename(model_paths.find_punct_model()).endswith(".onnx"))
+    finally:
+        model_paths.PUNCT_DIR = old
+
+
 def test_port_in_use():
     """L4: 要能区分"端口被抢"和"模型坏了", 前者才值得换端口重试"""
     import socket
@@ -423,10 +471,12 @@ def test_make_asr_passes_rule1():
     captured = {}
 
     class FakeStreamingAsr:
-        def __init__(self, num_threads=4, silence=0.8, rule1=2.4, max_utt_secs=None):
+        def __init__(self, num_threads=4, silence=0.8, rule1=2.4, max_utt_secs=None,
+                     punct=None):
             captured["silence"] = silence
             captured["rule1"] = rule1
             captured["max_utt_secs"] = max_utt_secs
+            captured["punct"] = punct
 
     class Args:
         asr_backend = "sherpa"
@@ -435,16 +485,22 @@ def test_make_asr_passes_rule1():
         max_utt_secs = 9.0
 
     orig = pipeline.StreamingAsr
+    orig_punct = pipeline.make_punctuation
     pipeline.StreamingAsr = FakeStreamingAsr
+    # 标点恢复器用假的(别在单测里加载真模型)
+    pipeline.make_punctuation = lambda enabled=True, num_threads=4: ("RESTORER", enabled)
     try:
         pipeline.make_asr(Args())
     finally:
         pipeline.StreamingAsr = orig
+        pipeline.make_punctuation = orig_punct
     check("make_asr 把 endpoint_rule1 传给 StreamingAsr",
           captured.get("rule1") == 0.8 and captured.get("silence") == 1.2,
           str(captured))
     check("make_asr 把 max_utt_secs 传给 StreamingAsr",
           captured.get("max_utt_secs") == 9.0, str(captured))
+    check("make_asr 把标点恢复器传给 StreamingAsr",
+          captured.get("punct") == ("RESTORER", True), str(captured))
 
 
 def test_split_clauses():
@@ -578,6 +634,10 @@ def test_args_to_cli():
     check("音色号传下去", argv[argv.index("--tts-voice") + 1] == "2", str(argv))
     check("抢话判定方式传下去",
           argv[argv.index("--vad-backend") + 1] == "silero", str(argv))
+    check("默认不传 --no-punctuation(默认补标点)", "--no-punctuation" not in argv, str(argv))
+    cfg["asr"]["punctuation"] = False
+    argv = vc.args_to_cli(vc.build_args(cfg))
+    check("关掉标点恢复时传 --no-punctuation", "--no-punctuation" in argv, str(argv))
 
 
 def test_args_to_cli_backend_override():
@@ -2850,6 +2910,8 @@ def main():
         test_tts_model_kind_and_voice_count,
         test_voice_activity_rms_backend,
         test_voice_activity_silero_missing_model,
+        test_restore_punctuation,
+        test_find_punct_model,
         test_port_in_use,
         test_open_log_appends_and_survives_locked_file,
         test_sherpa_endpoint_rules,

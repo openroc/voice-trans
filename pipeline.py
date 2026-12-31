@@ -152,8 +152,64 @@ def _sherpa_endpoint_rules(silence, rule1_floor=2.4):
     return rule1, silence
 
 
+class PunctuationRestorer:
+    """给 sherpa 的无标点输出补标点。
+
+    sherpa 的中文 paraformer 不带标点(词表里只有 ' 和 . 两个标点 token), 所以
+    出来的中文是一长串没有标点的字, 子句切分只能硬切。这里接一个 sherpa-onnx 的
+    ct-transformer 标点模型(中英双语)把标点补回来。
+
+    实测(本机, int8 模型): 98 字一句 72ms, 短句 6~18ms。
+    """
+
+    def __init__(self, model_path, num_threads=4):
+        cfg = sherpa_onnx.OfflinePunctuationConfig(
+            model=sherpa_onnx.OfflinePunctuationModelConfig(
+                ct_transformer=model_path,
+                num_threads=num_threads,
+            )
+        )
+        self.punct = sherpa_onnx.OfflinePunctuation(cfg)
+
+    def add(self, text):
+        """给一段没有标点的文本补标点。"""
+        return self.punct.add_punctuation(text)
+
+
+def restore_punctuation(text, restorer):
+    """用标点模型补标点; 出问题就用原文(不能因为标点失败把整句话丢掉)。"""
+    if restorer is None or not text:
+        return text
+    try:
+        out = restorer.add(text)
+    except Exception as e:
+        print(f"[ASR ] 标点恢复失败({e}), 用原文")
+        return text
+    return out or text
+
+
+def make_punctuation(enabled=True, num_threads=4):
+    """建标点恢复器; 模型不在就返回 None(不报错, 只是没有标点而已)。"""
+    if not enabled:
+        return None
+    path = model_paths.find_punct_model()
+    if not path:
+        print("[ASR ] 没找到标点模型, sherpa 的输出仍然没有标点"
+              "(子句切分只能硬切; 模型见 README「环境准备」)")
+        return None
+    try:
+        r = PunctuationRestorer(path, num_threads=num_threads)
+    except Exception as e:
+        print(f"[ASR ] 标点模型加载失败({e}), 继续用没有标点的输出")
+        return None
+    print(f"[ASR ] 标点恢复: {os.path.basename(path)}")
+    return r
+
+
 class StreamingAsr:
-    def __init__(self, num_threads=4, silence=0.8, rule1=2.4, max_utt_secs=None):
+    def __init__(self, num_threads=4, silence=0.8, rule1=2.4, max_utt_secs=None,
+                 punct=None):
+        self.punct = punct
         rule1_s, rule2_s = _sherpa_endpoint_rules(silence, rule1)
         # rule3: 一句话的时长上限(秒)。超过就当检测到了端点, 强制收句。
         # 不配置时给 300(基本等于不限制), 和以前的行为一样。
@@ -201,11 +257,11 @@ class StreamingAsr:
             return None
         text = self.flush().strip()
         self.reset()
-        return text
+        return restore_punctuation(text, getattr(self, "punct", None))
 
     def finish(self):
         """文件模式: 补一段静音后输出最终文本."""
-        return self.flush().strip()
+        return restore_punctuation(self.flush().strip(), getattr(self, "punct", None))
 
 
 # ------------------------------------------------------- ASR (FireRedASR2-AED / GGUF)
@@ -864,6 +920,7 @@ def make_asr(args, silence=None):
         silence=silence if silence is not None else args.endpoint_silence,
         rule1=getattr(args, "endpoint_rule1", 2.4),
         max_utt_secs=getattr(args, "max_utt_secs", None),
+        punct=make_punctuation(enabled=not getattr(args, "asr_punctuation_off", False)),
     )
 
 
@@ -2513,6 +2570,8 @@ def build_parser():
                     help="一句话超过该字符数就按标点边界切成小句, 一句一个翻译/合成任务(0=不切)")
     ap.add_argument("--vad-threshold", type=float, default=0.5,
                     help="firered server: Silero VAD 语音阈值(默认0.5, 环境噪声大可调0.6~0.8)")
+    ap.add_argument("--no-punctuation", dest="asr_punctuation_off", action="store_true",
+                    help="不给 sherpa 的输出补标点(默认补; 没下标点模型时自动跳过)")
     ap.add_argument("--mic-gate-rms", type=float, default=0.0,
                     help="输入能量门: RMS 低于该值的帧按静音喂给 ASR(默认0关闭, 底噪大可试0.005~0.015)")
     ap.add_argument("--mt-backend", choices=["opus", "llama"], default="opus", help="翻译后端: opus(本地CPU,默认) / llama(本地llama.cpp GPU服务)")

@@ -28,6 +28,8 @@ DEFAULTS = {
         "max_clause_chars": 60,
         "vad_threshold": 0.5,
         "mic_gate_rms": 0.0,
+        # 给 sherpa 的无标点输出补标点(有标点模型才补; firered 自带标点, 不用)
+        "punctuation": True,
         "threads": 8,
         "firered": {
             "model": r"H:\Models\models\firered-asr2-aed-q8_0.gguf",
@@ -320,6 +322,7 @@ def build_args(cfg, overrides=None):
         max_clause_chars=int(a.get("max_clause_chars", 60) or 0),
         vad_threshold=float(a["vad_threshold"]),
         mic_gate_rms=float(a["mic_gate_rms"]),
+        asr_punctuation_off=not bool(a.get("punctuation", True)),
         mt_backend=m["backend"],
         llama_url=m["llama_url"],
         llama_timeout=float(m["llama_timeout"]),
@@ -372,6 +375,8 @@ def args_to_cli(ns):
     argv += ["--max-clause-chars", str(ns.max_clause_chars)]
     argv += ["--vad-threshold", str(ns.vad_threshold)]
     argv += ["--mic-gate-rms", str(ns.mic_gate_rms)]
+    if getattr(ns, "asr_punctuation_off", False):
+        argv += ["--no-punctuation"]
     argv += ["--mt-backend", ns.mt_backend]
     # llama/firered 这两组参数一律传下去, 不按当前后端门控。
     # 原因: 命令行改后端(比如 vt-cli.ps1 -- --mt-backend llama)时, 配置里

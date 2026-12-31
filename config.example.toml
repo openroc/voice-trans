@@ -14,6 +14,8 @@ max_utt_secs = 8.0           # 连续说话超过该秒数强制切句; 留空=�
 max_clause_chars = 60        # 一句话超过该字符数就按标点边界切成小句, 一句一个翻译/合成任务; 0=不切
 vad_threshold = 0.5           # firered server: Silero VAD 阈值
 mic_gate_rms = 0.0           # 输入能量门; 底噪大可试 0.005~0.015
+punctuation = true           # 给 sherpa 的无标点输出补标点(需要 models/punct 下的标点模型;
+                              # firered 自带标点, 不受影响)
 threads = 8
 
 [asr.firered]
