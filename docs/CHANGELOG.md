@@ -2,6 +2,50 @@
 
 按时间倒着记。每次改动都配了单测，条目里写了「单测从 N 项加到 M 项」。
 
+## 2026-12-31：Kokoro TTS 实测（不换默认音色）+ TTS 模型类型自动识别
+
+- 来源：看了外部项目 SpeakHub（Electron 做的英语口语练习工具，MIT），它的 TTS 用
+  sherpa-onnx 的 **Kokoro**（int8 multi-lang v1.1），我们用 vits-piper（Ryan/Lessac）。
+  本机 `sherpa_onnx` 1.13.8 已经带 `OfflineTtsKokoroModelConfig`，模型也是同一份
+  官方 release，所以「换个模型目录就能用」，值得实测一下要不要换。
+- 实测结论：**本机不换**。下载 `kokoro-int8-multi-lang-v1_1`（tar.bz2 147MB，
+  解开后 model.int8.onnx 114MB + voices.bin 54MB + 中英词典 + espeak 数据），
+  同一批 6 句英文（22.1s 音频）对比：
+  - Kokoro：合成 58.7s，**整体 RTF 2.65**（4 线程 2.54 / 8 线程 2.09 / 16 线程 2.04，
+    加线程几乎没用）
+  - vits-piper Ryan-medium：合成 2.11s，**RTF 0.10**（Lessac-medium 0.10）
+  - 也就是 Kokoro 在本机**慢 22~26 倍**。原因是本机 CPU 是 Xeon E5-2680 v2
+    （Ivy Bridge，2013）**没有 AVX2/VNNI**，而装的 `sherpa_onnx` 轮子是 CPU-only
+    （无 CUDA）。实时链路里一句 4 秒的英文要合成 10 秒，不能用。
+  - **主观音质没有验证**（我听不了）：只验了客观指标（采样率 24kHz、时长、
+    RMS/峰值都正常）。试听文件在 `models/tts/_probe/`（Kokoro 与 Piper 各 6 句），
+    用户自己听。另有 phonemize 告警（`Unknown token` / `Skip unknown phonemes`），
+    个别音素的音标不在词表里，念法可能受影响。
+  - Kokoro v1.1-zh 的**音色顺序**取自 sherpa-onnx 官方
+    `scripts/kokoro/v1.1-zh/generate_voices_bin.py`：**只有 3 个英文音色**
+    （0=af_maple、1=af_sol、2=bf_vale），其余 100 个是中文音色（zf_*/zm_*）。
+    推理链路上是全英文，所以实际可用的就是这 3 个。
+- 顺带做的（让「换个模型目录」这条路不至于直接崩）：
+  - `model_paths.py` 新增 `tts_model_kind(model_dir)`（目录里有 `voices.bin` 就是
+    Kokoro，否则 vits）和 `kokoro_voice_count(model_dir)`（按 voices.bin 大小算，
+    一个音色 510×1×256 个 float32）。
+  - `pipeline.py: Tts` 按类型选配置：Kokoro 走 `OfflineTtsKokoroModelConfig`
+    （词典转音 + `phone-zh/date-zh/number-zh.fst` 规则），vits 走原来的
+    `OfflineTtsVitsModelConfig`。**以前把 `model_dir` 指向 Kokoro 目录会崩**
+    （sherpa 拿 vits 配置去读 Kokoro 模型，报错看不懂）。
+  - 新增音色号：配置 `[tts] voice_id`（默认 0）+ 命令行 `--tts-voice`。
+    Piper 只有一个音色（0）；Kokoro 可以选 0/1/2 那三个英文音色。
+    `vt/config.py` 的 `DEFAULTS`/`build_args`/`args_to_cli` 三处已同步，
+    `config.example.toml` 已加示例。界面设置页**暂时没加这一项的输入框**
+    （按约定只改配置层），在 `config.toml` 里手改即可，界面保存时不会弄丢。
+  - 新增 `tools/tts_probe.py`（独立探针，只验证不改主链路）：逐个音色模型合成同一批
+    句子，打印加载耗时/每句耗时/RTF，wav 写到 `models/tts/_probe/`；`--sid` 换音色；
+    `--list-voices` 只列音色数。音色模型的加载走主链路那个 `Tts` 类，不在探针里
+    再抄一遍配置。
+- 单测从 380 项加到 **386 项**（新增 6 项：voices.bin 判成 Kokoro / 音色数按文件大小
+  算 / 没有 voices.bin 判成 vits / 非 Kokoro 目录音色数 0 / 目录不存在时按 vits 处理 /
+  音色号从配置透传到命令行），全部通过。
+
 ## 2026-12-30：长句按子句边界切小句 + 强制切句的半截尾巴接下一句
 
 - 来源：上一条调研 Luna-Translator 借来的第一点（它的 `segment_cap.go`：一段话

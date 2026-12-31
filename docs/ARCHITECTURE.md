@@ -164,12 +164,15 @@ voice-trans/
     vad/silero_vad.onnx   # firered 后端切句用
     tts/vits-piper-en_US-lessac-medium/   # 女声(默认)
     tts/vits-piper-en_US-ryan-medium/     # 男声(本机在用)
+    tts/kokoro-int8-multi-lang-v1_1/      # Kokoro(可选, 本机太慢, 见 CHANGELOG)
     mt-gguf/              # llama 后端用的 GGUF(可选)
     fireRed/              # firered 后端用的 GGUF(可选)
   tools/
     fetch_models.ps1      # 把模型/运行时下齐
     test_units.py         # 离线单元测试
     bench_*.py            # 跑分脚本(延时/收句延迟)
+    clause_probe.py       # 子句切句探针
+    tts_probe.py          # TTS 音色探针(比 RTF, 出 wav)
     check_mt_behavior.py  # 翻译行为回归(会不会"回答问题")
     make_icon.py          # 生成 vt.ico
     build_cuda.bat        # 编译 CrispASR 的 CUDA 版
