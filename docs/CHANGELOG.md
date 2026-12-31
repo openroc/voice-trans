@@ -2,6 +2,42 @@
 
 按时间倒着记。每次改动都配了单测，条目里写了「单测从 N 项加到 M 项」。
 
+## 2026-12-31：抢话判定改用本地 Silero VAD（可退回旧的 RMS 阈值）
+
+- 来源：SpeakHub 用本地 Silero VAD 的「有人说话」事件触发抢话，我们原来只看
+  麦克风块的 **RMS 能量** —— 能量不等于语音，键盘声/关门声/纯音都能过阈值。
+- 实测（同一段音频同时跑两种判定，新增 `tools/vad_probe.py`）：
+  - 静音：两者都不判有人声 ✓
+  - 440Hz 纯音：**RMS 20/20 块全误判**，Silero **0/20**
+  - 白噪声(σ=0.05)：**RMS 20/20 误判**，Silero **0/20**
+  - 键盘声(短促咔哒)：**RMS 12/20 误判**，Silero **0/20**
+  - 真语音（27s 中文录音）：RMS 208/272 块（首次 100ms），Silero 203/272 块
+    （首次 400ms）
+  - 英文 TTS 合成当参考：Silero 40/43 块，首次 300ms
+  - 代价：每 100ms 块约 **1.5ms CPU**（约单核的 1.5%），而且**只在开抢话时才跑**
+- 选的是 sherpa 的**有状态** `VoiceActivityDetector`，不是逐窗 `is_speech`：逐窗那个
+  版本在词与词的停顿处会判 False（真语音只有 76% 的窗为 True），连续计数会被清零；
+  有状态那个内部带 min_speech(0.2s)/min_silence(0.5s) 迟滞，停顿不会清零
+  （实测语音→静音→语音：语音段判 True，插 200ms 静音仍 True，再一段静音才 False）。
+- 改动：
+  - 新增 `pipeline.VoiceActivity`（`backend="silero"` / `"rms"`）：Silero 用
+    `models/vad/silero_vad.onnx`（**和 firered 后端切句是同一个模型**，不用再下一份）；
+    RMS 沿用旧规则（超阈值 + 连续 3 块 = 300ms）。
+  - 新增命令行 `--vad-backend`（默认 `silero`）和配置 `[audio] vad_backend`；
+    `vt/config.py` 的 `DEFAULTS`/`build_args`/`args_to_cli` 三处已同步，
+    `config.example.toml` 已加示例。**Silero 模型不在时自动退回 RMS 并打印提示**
+    （不会静默换模型）。界面设置页暂时没加这一项的输入框（按约定只改配置层）。
+  - 抢话时不再每块都 `jobs.bump()`：说话持续时会反复作废 generation，把排队要播的
+    句子反复作废；现在**同一轮播放只打断一次**（`barge_reported` 当闸）。
+  - VAD 一直喂音频（不管当前在不在播）：状态断了，下次判定要重新计时。
+    VAD 那条流用**独立的一份重采样状态**，和喂 ASR 的那条流各走各的。
+- 注意（不是新问题，但换 Silero 后更明显）：外放喇叭时播报声会经麦克风回灌，
+  Silero 反而更容易认成人声（它本来就是语音）—— 两种判定都会自打断。
+  要抢话就戴耳机或走虚拟声卡（本机就是 CABLE 虚拟声卡，没这个问题）。
+- 单测从 386 项加到 **395 项**（新增 9 项：RMS 要连续 3 块、回落后计数清零、
+  `reset()` 后从头数、没有 VAD 时 `is_speech` 恒 False、Silero 模型缺失时报错、
+  抢话判定方式从配置透传到命令行），全部通过。
+
 ## 2026-12-31：Kokoro TTS 实测（不换默认音色）+ TTS 模型类型自动识别
 
 - 来源：看了外部项目 SpeakHub（Electron 做的英语口语练习工具，MIT），它的 TTS 用

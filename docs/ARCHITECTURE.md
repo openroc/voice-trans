@@ -173,6 +173,7 @@ voice-trans/
     bench_*.py            # 跑分脚本(延时/收句延迟)
     clause_probe.py       # 子句切句探针
     tts_probe.py          # TTS 音色探针(比 RTF, 出 wav)
+    vad_probe.py          # 抢话判定探针(Silero vs RMS)
     check_mt_behavior.py  # 翻译行为回归(会不会"回答问题")
     make_icon.py          # 生成 vt.ico
     build_cuda.bat        # 编译 CrispASR 的 CUDA 版
