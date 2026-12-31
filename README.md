@@ -114,6 +114,16 @@ $env:HF_ENDPOINT = "https://hf-mirror.com"
 
 `https://hf-mirror.com/csukuangfj/vad/resolve/main/silero_vad.onnx`（1.7 MB）
 
+**标点恢复（sherpa 后端用，可选但强烈建议）** → `models/punct/`
+
+sherpa 的中文 paraformer **不带标点**（出来的中文是一长串没有标点的字，子句切分
+只能硬切）。挂一个标点模型就能补回来，子句切分和译文质量都会明显变好：
+
+`https://github.com/k2-fsa/sherpa-onnx/releases/download/punctuation-models/sherpa-onnx-punct-ct-transformer-zh-en-vocab272727-2024-04-12-int8.tar.bz2`（61.7 MB）
+
+解压到 `models/punct/` 下任意子目录即可（程序按 `models/punct/*/model*.onnx` 找，
+int8 版优先）。没有这个模型也能跑，只是输出没标点（启动时会提示一行）。
+
 **GPU 路线（可选）**
 
 | 用途 | 文件 | 大小 | 地址 |

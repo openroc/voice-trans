@@ -50,6 +50,7 @@ uv pip install -r requirements.txt
 | `clause_probe.py` | 子句切句探针：文本/wav 跑 `split_clauses`/`ClauseSegmenter`，看切分、强制切句尾巴续接和整句翻/切子句翻对比（纯验证，不接主链路） |
 | `tts_probe.py` | TTS 音色探针：同一批英文句子在各个音色模型（vits-piper / Kokoro）上合成，比加载耗时/RTF，并把 wav 写到 `models/tts/_probe/` 自己听 |
 | `vad_probe.py` | 抢话判定探针：同一段音频同时跑 Silero VAD 和 RMS 能量阈值，看谁被键盘声/纯音骗到、谁先认出"有人说话"（内置合成样例 / `--wav` / `--mic`） |
+| `punct_probe.py` | 标点恢复探针：sherpa 的原始输出 vs 补标点后的输出，看子句切分和译文有什么变化（`--wav` / `--mt`） |
 
 `tools/crispasr/`（预编译二进制）和 `tools/crispasr-src/`（源码，1.1GB）是独立仓库，
 **不入库**。

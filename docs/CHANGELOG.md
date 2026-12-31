@@ -2,6 +2,40 @@
 
 按时间倒着记。每次改动都配了单测，条目里写了「单测从 N 项加到 M 项」。
 
+## 2026-12-31：sherpa 后端接上标点恢复（P0 的子句切分终于能用上）
+
+- 背景：sherpa 的中文 paraformer **不带标点**（词表里只有 `'` 和 `.`），出来的中文
+  是一长串没有标点的字 → P0 的「按标点边界切子句」在 sherpa 后端上只能硬切，
+  译文质量也明显比 firered（有标点）差一截。
+- 模型：sherpa-onnx 官方的 ct-transformer 标点模型（中英双语），
+  `sherpa-onnx-punct-ct-transformer-zh-en-vocab272727-2024-04-12-int8`（压缩包 61.7 MB，
+  解出来 model.int8.onnx 72 MB + tokens.json）。fp32 版 266 MB，没必要下。
+- 实测（27s 中文录音，sherpa 出 98 字一句）：
+  - 标点恢复后：「实时语音翻译工具的基本流程是这样的。首先采集麦克风音频，然后送入
+    语音识别模型，得到中文文本，……整个过程在本机完成，不需要联网。」
+  - 耗时：**+60ms / 一句**（本机 CPU；短句 6~18ms，98 字的长句 72ms）
+  - 子句切分：无标点时按 60 字硬切成 **2 段**（一段尾巴被砍掉）；有标点后按标点
+    切成 **3 段**（每段都是完整语义）
+  - MT 译文：无标点时是一长串 run-on（"The basic process of real-time voice
+    translation is to first take microphone audio and then send it to…"）；
+    有标点后明显更好（"The basic process for real-time voice translation is this.
+    First, you take microphone audio, then you send it to a voice recognition model…"）
+- 改动：
+  - `pipeline.PunctuationRestorer`（包 sherpa 的 `OfflinePunctuation`，本机这个版本
+    的方法名是 `add_punctuation`，不是 `punctuate`）+ `pipeline.restore_punctuation()`
+    （模型出错/返回空 → 用原文，**不能因为标点失败把整句话丢掉**）
+  - sherpa 后端的 `take_final()` / `finish()` 在返回文本前补标点；firered 不受影响
+    （它自己就带标点）
+  - 新增命令行 `--no-punctuation` 和配置 `[asr] punctuation`（默认 true）。
+    **没下标点模型也能跑**：启动时提示一行就跳过，`vt/doctor.py` 里是 WARN 不是 ERROR
+  - `model_paths.find_punct_model()`：按 `models/punct/*/model*.onnx` 找（int8 优先）
+  - `tools/fetch_models.ps1` 加了标点模型下载（tar.bz2 交给 python 解，Windows 自带
+    tar 的 bzip2 路径不稳，会报 "Invalid argument"）
+- 注意：这个标点模型是**中英双语**的，喂英文时会在小数点两侧加空格
+  （"3 . 14"）。我们只对 ASR 的中文输出用标点，英文是 MT 出来的，不受影响。
+- 单测从 395 项加到 **407 项**（新增 12 项：标点恢复的四种情况/模型查找规则/
+  配置透传），全部通过。
+
 ## 2026-12-31：抢话判定改用本地 Silero VAD（可退回旧的 RMS 阈值）
 
 - 来源：SpeakHub 用本地 Silero VAD 的「有人说话」事件触发抢话，我们原来只看
