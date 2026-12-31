@@ -1493,29 +1493,63 @@ class OutputSink:
 
 
 class Tts:
+    # 类级默认值: 测试里用 object.__new__ 造对象时不会跑 __init__
+    kind = "vits"
+    voice_id = 0
+
     def __init__(self, model_dir=DEFAULT_TTS_DIR, num_threads=4,
-                 alert_wav=None, alert_delay=0.0):
+                 alert_wav=None, alert_delay=0.0, voice_id=0):
         model_path = _find_tts_onnx(model_dir)
-        cfg = sherpa_onnx.OfflineTtsConfig(
-            model=sherpa_onnx.OfflineTtsModelConfig(
-                vits=sherpa_onnx.OfflineTtsVitsModelConfig(
-                    model=model_path,
-                    lexicon="",
-                    tokens=os.path.join(model_dir, "tokens.txt"),
-                    data_dir=os.path.join(model_dir, "espeak-ng-data"),
-                    dict_dir="",
+        kind = model_paths.tts_model_kind(model_dir)
+        if kind == "kokoro":
+            # Kokoro: 音色向量在 voices.bin 里, 英文走词典转音(lexicon-us-en/zh)
+            lex = [os.path.join(model_dir, n) for n in ("lexicon-us-en.txt", "lexicon-zh.txt")
+                   if os.path.isfile(os.path.join(model_dir, n))]
+            fsts = [os.path.join(model_dir, n) for n in
+                    ("phone-zh.fst", "date-zh.fst", "number-zh.fst")
+                    if os.path.isfile(os.path.join(model_dir, n))]
+            cfg = sherpa_onnx.OfflineTtsConfig(
+                model=sherpa_onnx.OfflineTtsModelConfig(
+                    kokoro=sherpa_onnx.OfflineTtsKokoroModelConfig(
+                        model=model_path,
+                        voices=os.path.join(model_dir, "voices.bin"),
+                        tokens=os.path.join(model_dir, "tokens.txt"),
+                        data_dir=os.path.join(model_dir, "espeak-ng-data"),
+                        dict_dir=os.path.join(model_dir, "dict"),
+                        lexicon=",".join(lex),
+                    ),
+                    num_threads=num_threads,
                 ),
-                num_threads=num_threads,
-            ),
-            rule_fsts="",
-            max_num_sentences=1,
-        )
+                rule_fsts=",".join(fsts),
+                max_num_sentences=1,
+            )
+        else:
+            cfg = sherpa_onnx.OfflineTtsConfig(
+                model=sherpa_onnx.OfflineTtsModelConfig(
+                    vits=sherpa_onnx.OfflineTtsVitsModelConfig(
+                        model=model_path,
+                        lexicon="",
+                        tokens=os.path.join(model_dir, "tokens.txt"),
+                        data_dir=os.path.join(model_dir, "espeak-ng-data"),
+                        dict_dir="",
+                    ),
+                    num_threads=num_threads,
+                ),
+                rule_fsts="",
+                max_num_sentences=1,
+            )
         self.tts = sherpa_onnx.OfflineTts(cfg)
         self.sample_rate = self.tts.sample_rate
+        self.kind = kind
+        self.voice_id = int(voice_id or 0)
         # 播英文前的提示音: alert_wav 给路径, alert_delay 是提示音到英文之间的秒数
         self.alert_wav = alert_wav
         self.alert_delay = max(0.0, float(alert_delay or 0.0))
         self._alert = None
+        if kind == "kokoro":
+            n = model_paths.kokoro_voice_count(model_dir)
+            print(f"[TTS ] Kokoro 模型: {os.path.basename(model_dir)} "
+                  f"(音色 {n} 个, 用 voice_id={self.voice_id})")
         if alert_wav:
             self._alert = load_wav_mono(alert_wav)
             if self._alert is not None:
@@ -1689,7 +1723,7 @@ class Tts:
                             return 0
                     return 0 if (should_stop and should_stop()) else 1
 
-                self.tts.generate(chunk, sid=0, speed=1.0, callback=cb)
+                self.tts.generate(chunk, sid=self.voice_id, speed=1.0, callback=cb)
                 n_done = i + 1
         finally:
             if out_holder is not None and out_holder.get("stream") is out:
@@ -1860,7 +1894,8 @@ def run_file(args):
     asr = make_asr(args)
     try:
         tr = make_translator(args)
-        tts = Tts(model_dir=args.tts_model_dir)
+        tts = Tts(model_dir=args.tts_model_dir,
+                  voice_id=getattr(args, "tts_voice", 0))
 
         audio = read_wav(args.file)
         print(f"[file] {len(audio) / SAMPLE_RATE:.2f}s audio, feed in {FRAME_MS}ms chunks")
@@ -1954,7 +1989,8 @@ def run_live(args):
             return
         tts = Tts(model_dir=args.tts_model_dir,
                    alert_wav=getattr(args, "alert_wav", None),
-                   alert_delay=getattr(args, "alert_delay", 0.0))
+                   alert_delay=getattr(args, "alert_delay", 0.0),
+                   voice_id=getattr(args, "tts_voice", 0))
         # 输出流整场共用一个: 不再每合成一句就开一次、声卡关一次
         sink = tts.make_sink(device=args.out_device)
         if stop_flag.is_set():
@@ -2345,7 +2381,8 @@ def check(args):
         tr = make_translator(args)
         print(" ok ->", tr.translate("你好，世界"))
         print("[3/3] TTS ...", end="", flush=True)
-        tts = Tts(model_dir=args.tts_model_dir)
+        tts = Tts(model_dir=args.tts_model_dir,
+                  voice_id=getattr(args, "tts_voice", 0))
         print(f" ok, {tts.sample_rate}Hz")
     finally:
         # 中途失败也要收掉 ASR: firered 后端会拉起一个 crispasr server 子进程
@@ -2398,6 +2435,8 @@ def build_parser():
                     help="把界面用的结构化事件写成 JSONL(每行一个 JSON)到这个文件; "
                          "界面靠它把中文和英文配对, 不要手工用")
     ap.add_argument("--tts-model-dir", default=DEFAULT_TTS_DIR, help="Piper VITS 模型目录(可换男声模型目录)")
+    ap.add_argument("--tts-voice", type=int, default=0,
+                    help="音色号: Piper 只有一个(0); Kokoro 有 103 个, 0=af_maple 1=af_sol 2=bf_vale")
     ap.add_argument("--alert-wav", default=None,
                     help="播英文语音之前先放的提示音(wav 路径); 不给就不放")
     ap.add_argument("--alert-delay", type=float, default=0.0,

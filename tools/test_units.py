@@ -24,6 +24,7 @@ import numpy as np
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 import pipeline  # noqa: E402
+import model_paths  # noqa: E402
 
 FAILED = []
 
@@ -288,6 +289,32 @@ def test_find_tts_onnx_picks_matching_name():
     check("L6 兜底选择可复现", len(picks) == 1, str(picks))
 
 
+def test_tts_model_kind_and_voice_count():
+    """L6: 有 voices.bin 的目录按 Kokoro 加载(音色向量单独放一个文件)"""
+    root = tempfile.mkdtemp()
+    kokoro = os.path.join(root, "kokoro-int8-multi-lang-v1_1")
+    os.makedirs(kokoro)
+    # 一个音色 510x1x256 个 float32
+    per_voice = 510 * 256 * 4
+    with open(os.path.join(kokoro, "voices.bin"), "wb") as f:
+        f.write(b"\0" * (per_voice * 3))
+    check("L6 voices.bin -> kokoro", model_paths.tts_model_kind(kokoro) == "kokoro",
+          model_paths.tts_model_kind(kokoro))
+    check("L6 kokoro 音色数按 voices.bin 大小算",
+          model_paths.kokoro_voice_count(kokoro) == 3,
+          model_paths.kokoro_voice_count(kokoro))
+
+    vits = os.path.join(root, "vits-piper-en_US-ryan-medium")
+    os.makedirs(vits)
+    open(os.path.join(vits, "model.onnx"), "wb").close()
+    check("L6 没有 voices.bin -> vits", model_paths.tts_model_kind(vits) == "vits",
+          model_paths.tts_model_kind(vits))
+    check("L6 非 kokoro 目录音色数 0", model_paths.kokoro_voice_count(vits) == 0)
+
+    check("L6 目录不存在时按 vits 处理",
+          model_paths.tts_model_kind(os.path.join(root, "nope")) == "vits")
+
+
 def test_port_in_use():
     """L4: 要能区分"端口被抢"和"模型坏了", 前者才值得换端口重试"""
     import socket
@@ -516,6 +543,9 @@ def test_args_to_cli():
     check("ASR=firered 时也传 endpoint 参数", "--endpoint-silence" in argv, str(argv))
     check("ASR 参数都传下去(切句上限等)",
           "--max-clause-chars" in argv and "--max-utt-secs" not in argv, str(argv))
+    cfg["tts"]["voice_id"] = 2
+    argv = vc.args_to_cli(vc.build_args(cfg))
+    check("音色号传下去", argv[argv.index("--tts-voice") + 1] == "2", str(argv))
 
 
 def test_args_to_cli_backend_override():
@@ -2785,6 +2815,7 @@ def main():
         test_tts_write_failure_warns,
         test_resample_continuity,
         test_find_tts_onnx_picks_matching_name,
+        test_tts_model_kind_and_voice_count,
         test_port_in_use,
         test_open_log_appends_and_survives_locked_file,
         test_sherpa_endpoint_rules,

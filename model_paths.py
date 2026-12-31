@@ -49,6 +49,27 @@ def find_firered_exe(explicit=None):
     )
 
 
+def tts_model_kind(model_dir):
+    """音色模型是哪一类: "kokoro" 还是 "vits"。
+
+    判据是目录里有没有 voices.bin —— Kokoro 的音色向量单独存在这个文件里,
+    vits(Piper) 是一个音色一个 .onnx, 没有 voices.bin。
+    """
+    try:
+        return "kokoro" if os.path.isfile(os.path.join(model_dir, "voices.bin")) else "vits"
+    except OSError:
+        return "vits"
+
+
+def kokoro_voice_count(model_dir):
+    """Kokoro 的音色个数(voices.bin 里每个音色 510x1x256 个 float32)。"""
+    path = os.path.join(model_dir, "voices.bin")
+    if not os.path.isfile(path):
+        return 0
+    per_voice = 510 * 1 * 256 * 4
+    return os.path.getsize(path) // per_voice
+
+
 def find_tts_onnx(model_dir):
     """音色目录里挑一个 .onnx; 多个时挑文件名和目录名对得上的那个。"""
     files = [f for f in os.listdir(model_dir) if f.endswith(".onnx")]

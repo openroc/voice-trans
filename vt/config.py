@@ -48,6 +48,8 @@ DEFAULTS = {
     },
     "tts": {
         "model_dir": os.path.join("models", "tts", "vits-piper-en_US-lessac-medium"),
+        # 音色号: Piper 只有一个(0); Kokoro 目录有 103 个, 0=af_maple 1=af_sol 2=bf_vale
+        "voice_id": 0,
     },
     "audio": {
         "mic": None,
@@ -323,6 +325,7 @@ def build_args(cfg, overrides=None):
         latency_csv=(cfg["run"]["latency_csv"] or None),
         log_file=(resolve_path(cfg["run"].get("log_file")) or None),
         tts_model_dir=t["model_dir"],
+        tts_voice=int(t.get("voice_id", 0) or 0),
         asr_backend=a["backend"],
         firered_model=fr["model"],
         firered_exe=(fr["exe"] or None),
@@ -382,6 +385,7 @@ def args_to_cli(ns):
     if getattr(ns, "log_file", None):
         argv += ["--log-file", str(ns.log_file)]
     argv += ["--tts-model-dir", ns.tts_model_dir]
+    argv += ["--tts-voice", str(getattr(ns, "tts_voice", 0) or 0)]
     argv += ["--asr-backend", ns.asr_backend]
     if ns.firered_model:
         argv += ["--firered-model", str(ns.firered_model)]

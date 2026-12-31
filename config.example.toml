@@ -34,6 +34,8 @@ thinking = false             # 打开会慢 10 倍并拖慢同卡 ASR
 
 [tts]
 model_dir = "models\\tts\\vits-piper-en_US-ryan-medium"
+voice_id = 0                    # 音色号: Piper 只有一个(0); 换成 Kokoro 目录时有 103 个
+                              # (0=af_maple 1=af_sol 2=bf_vale, 其余是中文音色)
 
 [audio]
 mic = 60                     # 输入设备编号; 留空 = 系统默认
